@@ -555,6 +555,9 @@ def get_json_params(json_fn: str, verbose: bool = False) -> Dict:
             float(valuation_section["wideDays_max"]),
         ],
         "uptrendSignalMethod":  valuation_section["uptrendSignalMethod"],
+        "minmaxSignalRule": valuation_section.get(
+            "minmaxSignalRule", "combined"
+        ),
         "stockWeightMethod":     valuation_section.get(
                                     "stockWeightMethod",
                                     "delta_rank_sharpe_weight",

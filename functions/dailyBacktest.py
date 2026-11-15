@@ -211,6 +211,9 @@ def computeDailyBacktest(
     params['lowPct'] = lowPct
     params['hiPct'] = hiPct
     _params = get_json_params(json_fn)
+    params["minmaxSignalRule"] = _params.get(
+        "minmaxSignalRule", "combined"
+    )
     params['stockList'] = _params['stockList']
     params['stockWeightMethod'] = stockWeightMethod
     # Channel and fit-window settings used by 'linear_extrapolate'.
@@ -291,7 +294,11 @@ def computeDailyBacktest(
     if params['uptrendSignalMethod'] == 'percentileChannels':
         signal2D, lowChannel, hiChannel = computeSignal2D( adjClose_despike, gainloss, params )
     else:
-        signal2D = computeSignal2D( adjClose_despike, gainloss, params )
+        signal_prices = adjClose_despike
+        if (params["uptrendSignalMethod"] == "minmaxChannels"
+                and params.get("minmaxSignalRule") == "mediumMidpoint"):
+            signal_prices = adjClose
+        signal2D = computeSignal2D(signal_prices, gainloss, params)
 
     signal2D_1 = signal2D.copy()
 

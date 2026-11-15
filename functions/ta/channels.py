@@ -194,6 +194,7 @@ def dpgchannel_2D(x: NDArray[np.floating], minperiod: int, maxperiod: int,
         
     Note:
         - More efficient than calling dpgchannel in a loop
+        - Fractional lookback starts are truncated to integer indices
         - For early data points with insufficient history, uses available data
         - Named 'dpg' for Donald P. Galanis (original developer)
     """
@@ -203,7 +204,7 @@ def dpgchannel_2D(x: NDArray[np.floating], minperiod: int, maxperiod: int,
     for i in range(x.shape[1]):
         divisor = 0
         for j in range(len(periods)):
-            minx = max(1, i-periods[j])
+            minx = int(max(1, i-periods[j]))
             if len(x[0, minx:i]) < 1:
                 minchannel[:, i] = minchannel[:, i] + x[:, i]
                 maxchannel[:, i] = maxchannel[:, i] + x[:, i]

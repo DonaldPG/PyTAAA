@@ -451,6 +451,9 @@ def execute_single_backtest(
             ),
             'lowPct': lowPct,
             'hiPct': hiPct,
+            'minmaxSignalRule': validated_params.get(
+                'minmaxSignalRule', 'combined'
+            ),
             'minperiod': validated_params.get('minperiod', 4),
             'maxperiod': validated_params.get('maxperiod', 12),
             'incperiod': validated_params.get('incperiod', 3),

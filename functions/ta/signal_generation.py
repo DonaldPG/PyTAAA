@@ -158,6 +158,8 @@ def computeSignal2D(adjClose: NDArray[np.floating], gainloss: NDArray[np.floatin
             - linearFitTarget (str): 'channel_mid' (default) or 'prices'
               for 'linear_extrapolate'
             - narrowDays, mediumDays, wideDays (list): Channel periods
+            - minmaxSignalRule (str): 'combined' (default) or
+              'mediumMidpoint' for price above the medium-channel midpoint
             - lowPct, hiPct (float): Percentile levels for channels
             
     Returns:
@@ -256,6 +258,21 @@ def computeSignal2D(adjClose: NDArray[np.floating], gainloss: NDArray[np.floatin
         return signal2D
 
     elif uptrendSignalMethod == 'minmaxChannels':
+        rule = params.get("minmaxSignalRule", "combined")
+        if rule not in ("combined", "mediumMidpoint"):
+            raise ValueError(f"Unknown minmaxSignalRule: {rule!r}")
+        if rule == "mediumMidpoint":
+            minimum, maximum = mediumDays[0], mediumDays[-1]
+            if not 0 < minimum < maximum:
+                raise ValueError(
+                    "Medium-channel periods require 0 < min < max."
+                )
+            lower, upper = dpgchannel_2D(
+                adjClose, minimum, maximum, (maximum - minimum) / 7.0
+            )
+            # Match the study's strict comparison, including flat history.
+            return (adjClose > (lower + upper) / 2.0).astype(float)
+
         logger.info("Using 3 minmax channels for signal2D")
         logger.info("Calculating signal2D using '%s' method", uptrendSignalMethod)
 
