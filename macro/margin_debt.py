@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from io import StringIO
 import json
+import logging
 import os
 
 import matplotlib
@@ -69,6 +70,7 @@ EXTREMA_WINDOWS_LABEL = "/".join(str(window) for window in EXTREMA_WINDOWS)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SIGNAL_PARAMS_PATH = os.path.join(REPO_ROOT, "studies", "margin_debt_signal_params.json")
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=16)
@@ -85,8 +87,21 @@ def _fred_series(series_id: str) -> pd.Series:
     except requests.RequestException:
         return pd.Series(dtype=float, name=series_id)
 
-    frame = pd.read_csv(StringIO(response.text))
+    try:
+        frame = pd.read_csv(StringIO(response.text))
+    except pd.errors.ParserError as exc:
+        logger.warning(
+            "Unable to parse FRED CSV for series %s: %s",
+            series_id,
+            exc,
+        )
+        return pd.Series(dtype=float, name=series_id)
+
     if frame.shape[1] < 2:
+        logger.warning(
+            "FRED CSV for series %s did not contain date and value columns",
+            series_id,
+        )
         return pd.Series(dtype=float, name=series_id)
 
     date_col = frame.columns[0]

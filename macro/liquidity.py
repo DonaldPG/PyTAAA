@@ -484,10 +484,15 @@ def central_bank_liquidity_components() -> pd.DataFrame:
     if not pboc_series.empty:
         series_map["PBOC"] = pboc_series
 
-    frame = pd.concat(
-        [series.rename(name) for name, series in series_map.items() if not series.empty],
-        axis=1,
-    ).sort_index()
+    available = [
+        series.rename(name)
+        for name, series in series_map.items()
+        if not series.empty
+    ]
+    if not available:
+        return pd.DataFrame()
+
+    frame = pd.concat(available, axis=1).sort_index()
     # Keep the union of dates so pre-2013 history is retained even when some
     # central-bank series start later than others.
     frame = frame.ffill()
@@ -657,7 +662,7 @@ def make_liquidity_plot(json_fn: str) -> str:
     components = central_bank_liquidity_components()
     full = global_liquidity_full()
     flash = global_liquidity_flash()
-    fed_stimulus = fed_stimulus_injection()
+    fed_stimulus = _safe_series_fetch("Fed stimulus", fed_stimulus_injection)
     contributor_count = global_liquidity_contributor_count(components)
     frame = pd.concat([full, flash], axis=1, join="inner").dropna()
     frame.columns = ["Global Liquidity", "90D Mean"]
