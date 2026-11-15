@@ -213,6 +213,11 @@ def computeDailyBacktest(
     _params = get_json_params(json_fn)
     params['stockList'] = _params['stockList']
     params['stockWeightMethod'] = stockWeightMethod
+    # Channel and fit-window settings used by 'linear_extrapolate'.
+    for _key in ("minperiod", "maxperiod", "incperiod",
+                 "numdaysinfit", "offset", "linearFitTarget"):
+        if _key in _params:
+            params[_key] = _params[_key]
 
     print("\n\n\n ... inside dailyBacktest.py/computeDailyBacktest ...")
     print("\n   . params = " + str(params))
@@ -728,4 +733,3 @@ def computeDailyBacktest(
     print("portfolio annualized gains & sharpe from target date: ", Portfolioannualgainfromtargetdate,Portfoliosharpefromtargetdate)
 
     return
-

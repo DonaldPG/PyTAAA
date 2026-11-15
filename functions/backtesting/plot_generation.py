@@ -52,6 +52,22 @@ def calculate_cagr(end_value, start_value, days):
         return 0.0
 
 
+def beat_buy_hold_text(beat_test: float, beat_test2: float) -> str:
+    """Format the beat-BuyHold annotation shown on backtest plots.
+
+    Args:
+        beat_test: ``beatBuyHoldTest`` (weighted Sharpe excess).
+        beat_test2: ``beatBuyHoldTest2`` (fraction of tests passed).
+
+    Returns:
+        Annotation such as ``"85.19%  (1.480)  beats BuyHold..."``.
+    """
+    text = f"{beat_test2:.2%}  ({beat_test:5.3f})"
+    if beat_test > 0.:
+        text += "  beats BuyHold..."
+    return text
+
+
 def generate_backtest_plot(
     datearray,
     monthvalue,
@@ -65,7 +81,8 @@ def generate_backtest_plot(
     monthPctInvested,
     last_symbols_text="",
     output_dir=None,
-    runnum=None
+    runnum=None,
+    stock_values=None,
 ):
     """
     Generate a Monte Carlo backtest performance plot (full original implementation).
@@ -88,6 +105,10 @@ def generate_backtest_plot(
         last_symbols_text: Text string of last selected symbols
         output_dir: Optional output directory (if None, determined from JSON)
         runnum: Run identifier string (if None, auto-generated from symbols file)
+        stock_values: 2D array of individual stock values [stocks x dates]
+            used for the buy-and-hold benchmark of the beat-BuyHold
+            tests (same benchmark as the Monte Carlo CSV).  If None,
+            ``BuyHoldPortfolioValue`` is used as the benchmark.
         
     Returns:
         Path to generated PNG file
@@ -194,9 +215,24 @@ def generate_backtest_plot(
     VarPctDrawdown2Yr = np.mean(VarPctPortfolioDrawdown[-504:]) if n_days >= 504 else np.nan
     VarPctDrawdown1Yr = np.mean(VarPctPortfolioDrawdown[-252:]) if n_days >= 252 else np.nan
     
-    # Calculate beat-buy-hold metrics (simplified - set to 0 for now)
-    beatBuyHoldTest2 = 0.0
-    beatBuyHoldTest2VarPct = 0.0
+    #############################################################
+    # Beat-BuyHold tests, computed exactly as for the CSV columns
+    # beatBuyHoldTest and beatBuyHoldTest2, for both the traded and
+    # the variable-percent-invested portfolios.
+    #############################################################
+    from functions.backtesting.monte_carlo_runner import (  # noqa: PLC0415
+        _compute_bh_stats,
+        compute_beat_buy_hold,
+    )
+    if stock_values is None:
+        stock_values = np.atleast_2d(np.asarray(BuyHoldPortfolioValue))
+    bh_stats = _compute_bh_stats(stock_values)
+    beatBuyHoldTest, beatBuyHoldTest2 = compute_beat_buy_hold(
+        avg_monthvalue, stock_values, bh_stats
+    )
+    beatBuyHoldTestVarPct, beatBuyHoldTest2VarPct = compute_beat_buy_hold(
+        avg_varpct_monthvalue, stock_values, bh_stats
+    )
     
     # Determine output directory if not provided
     if output_dir is None:
@@ -386,15 +422,14 @@ def generate_backtest_plot(
     plt.text(2250,10.**(np.log10(7000)+(.75*plotrange)),' 2 Yr  '+fVSharpe2Yr+'  '+vdisplay_2yr+'  '+fVDrawdown2Yr,fontsize=8,color='b')
     plt.text(2250,10.**(np.log10(7000)+(.71*plotrange)),' 1 Yr  '+fVSharpe1Yr+'  '+vdisplay_1yr+'  '+fVDrawdown1Yr,fontsize=8,color='b')
     
-    if beatBuyHoldTest2 > 0.:
-        plt.text(50,10.**(np.log10(7000)+(.65*plotrange)),format(beatBuyHoldTest2,'.2%')+'  beats BuyHold...')
-    else:
-        plt.text(50,10.**(np.log10(7000)+(.65*plotrange)),format(beatBuyHoldTest2,'.2%'))
-    
-    if beatBuyHoldTest2VarPct > 0.:
-        plt.text(50,10.**(np.log10(7000)+(.59*plotrange)),format(beatBuyHoldTest2VarPct,'.2%')+'  beats BuyHold...',color='b')
-    else:
-        plt.text(50,10.**(np.log10(7000)+(.59*plotrange)),format(beatBuyHoldTest2VarPct,'.2%'),color='b')
+    # As in the legacy backtest: beatBuyHoldTest2 is shown as a
+    # percentage, flagged when beatBuyHoldTest (Sharpe-based) > 0.
+    beat_text = beat_buy_hold_text(beatBuyHoldTest, beatBuyHoldTest2)
+    plt.text(50,10.**(np.log10(7000)+(.65*plotrange)),beat_text)
+    beat_text_varpct = beat_buy_hold_text(
+        beatBuyHoldTestVarPct, beatBuyHoldTest2VarPct
+    )
+    plt.text(50,10.**(np.log10(7000)+(.59*plotrange)),beat_text_varpct,color='b')
     
     plt.text(50,10.**(np.log10(7000)+(.54*plotrange)),last_symbols_text,fontsize=8)
     

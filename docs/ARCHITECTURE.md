@@ -178,7 +178,7 @@ The technical analysis functions are organized into focused submodules within `f
   - `dpgchannel()`, `dpgchannel_2D()`: Min/max price channels
 
 - **`functions/ta/signal_generation.py`** (196 lines) — Trading signal generation
-  - `computeSignal2D()`: Core signal generation supporting 4 methods (SMAs, HMAs, minmaxChannels, percentileChannels)
+  - `computeSignal2D()`: Core signal generation supporting 5 methods (SMAs, HMAs, minmaxChannels, percentileChannels, linear_extrapolate)
 
 - **`functions/ta/rolling_metrics.py`** (167 lines) — Performance metrics
   - `move_sharpe_2D()`: Rolling Sharpe ratio

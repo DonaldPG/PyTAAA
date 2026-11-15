@@ -571,6 +571,11 @@ def get_json_params(json_fn: str, verbose: bool = False) -> Dict:
                                     valuation_section.get("numdaysinfit2", 200)
                                 ),
         "offset":               int(valuation_section.get("offset", 0)),
+        "linearFitTarget":      str(
+                                    valuation_section.get(
+                                        "linearFitTarget", "channel_mid"
+                                    )
+                                ),
         "stockList":            valuation_section["stockList"],
         "symbols_file":         valuation_section["symbols_file"],
         # Rolling window data-quality filter.

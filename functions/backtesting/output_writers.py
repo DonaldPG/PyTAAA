@@ -75,7 +75,10 @@ _CSV_COLUMNS = (
     "Avg Drawdown 1 Yr,"
     "beatBuyHoldTest,"
     "beatBuyHoldTest2,"
-    "param varied"
+    "param varied,"
+    "numdaysinfit,"
+    "offset,"
+    "linearFitTarget"
 )
 
 
@@ -196,7 +199,10 @@ def format_csv_row(
         + _f(metrics.get("Drawdown1Yr"), "5.4f") + ","
         + _f(metrics.get("beatBuyHoldTest"), "5.3f") + ","
         + _f(metrics.get("beatBuyHoldTest2"), ".2%") + ","
-        + str(params.get("paramNumberToVary", ""))
+        + str(params.get("paramNumberToVary", "")) + ","
+        + str(params.get("numdaysinfit", "")) + ","
+        + str(params.get("offset", "")) + ","
+        + str(params.get("linearFitTarget", ""))
         + "\n"
     )
     return row

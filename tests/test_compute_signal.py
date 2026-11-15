@@ -186,3 +186,116 @@ def test_multiple_stocks_independent_signals():
 
     assert signal2D[0, -1] == 1.0, "Uptrending stock A should have signal=1."
     assert signal2D[1, -1] == 0.0, "Downtrending stock B should have signal=0."
+
+
+def test_linear_extrapolated_trend_matches_polyfit():
+    """Vectorized rolling fit equals an explicit gapped polyfit."""
+    from functions.ta.channels import dpgchannel_2D
+    from functions.ta.signal_generation import linear_extrapolated_trend_2D
+
+    rng = np.random.default_rng(11)
+    adjClose = np.cumprod(
+        1.0 + rng.normal(0.0005, 0.02, (3, 120)), axis=1
+    ) * 100.0
+    numdaysinfit, offset = 20, 5
+    trend = linear_extrapolated_trend_2D(adjClose, 4, 12, 3, numdaysinfit, offset)
+
+    lower, upper = dpgchannel_2D(adjClose, 4, 12, 3)
+    mid = (lower + upper) / 2.0
+    assert np.all(np.isnan(trend[:, :numdaysinfit + offset - 1]))
+    for jj in (numdaysinfit + offset - 1, 60, 119):
+        fit_idx = np.arange(jj - offset - numdaysinfit + 1, jj - offset + 1)
+        for ii in range(adjClose.shape[0]):
+            coeffs = np.polyfit(fit_idx, mid[ii, fit_idx], 1)
+            assert trend[ii, jj] == pytest.approx(np.polyval(coeffs, jj))
+
+
+@pytest.mark.parametrize("method", ["linear_extrapolate", "linear_extrap"])
+def test_linear_extrapolate_signal(method):
+    """Price below the extrapolated trend is a downtrend (signal 0).
+
+    Stock A rises steadily. Stock B rises the same way, then drops 15%
+    during the excluded recent days so its price falls below the
+    extrapolated trend. Stock C has a NaN final price.
+    """
+    from functions.ta.signal_generation import computeSignal2D
+
+    n_days = 150
+    base = 100.0 * (1.005 ** np.arange(n_days))
+    dropped = base.copy()
+    dropped[-3:] *= 0.85
+    nan_last = base.copy()
+    nan_last[-1] = np.nan
+    adjClose = np.stack([base, dropped, nan_last])
+    gainloss = _gainloss(adjClose)
+    gainloss[np.isnan(gainloss)] = 1.0
+
+    params = _sma_params()
+    params.update(
+        uptrendSignalMethod=method, numdaysinfit=30, offset=5
+    )
+    signal2D = computeSignal2D(adjClose, gainloss, params)
+
+    assert signal2D.shape == adjClose.shape
+    assert signal2D[0, -1] == 1.0
+    assert signal2D[1, -1] == 0.0
+    assert signal2D[2, -1] == 0.0
+    # No signal before a full fit window is available.
+    assert np.all(signal2D[:, :30 + 5 - 1] == 0.0)
+
+
+def test_linear_extrapolated_trend_prices_matches_polyfit():
+    """The 'prices' fit target fits adjusted closes directly."""
+    from functions.ta.signal_generation import linear_extrapolated_trend_2D
+
+    rng = np.random.default_rng(7)
+    adjClose = np.cumprod(
+        1.0 + rng.normal(0.0005, 0.02, (2, 100)), axis=1
+    ) * 100.0
+    numdaysinfit, offset = 15, 3
+    trend = linear_extrapolated_trend_2D(
+        adjClose, 4, 12, 3, numdaysinfit, offset, fit_target="prices"
+    )
+    for jj in (numdaysinfit + offset - 1, 50, 99):
+        fit_idx = np.arange(jj - offset - numdaysinfit + 1, jj - offset + 1)
+        for ii in range(adjClose.shape[0]):
+            coeffs = np.polyfit(fit_idx, adjClose[ii, fit_idx], 1)
+            assert trend[ii, jj] == pytest.approx(np.polyval(coeffs, jj))
+
+
+def test_linear_extrapolated_trend_invalid_target():
+    """An unknown fit target raises ValueError."""
+    from functions.ta.signal_generation import linear_extrapolated_trend_2D
+
+    adjClose = np.ones((1, 50))
+    with pytest.raises(ValueError):
+        linear_extrapolated_trend_2D(
+            adjClose, 4, 12, 3, 10, 2, fit_target="bogus"
+        )
+
+
+def test_linear_extrapolate_signal_uses_fit_target():
+    """computeSignal2D passes linearFitTarget through to the fit."""
+    from functions.ta.signal_generation import (
+        computeSignal2D,
+        linear_extrapolated_trend_2D,
+    )
+
+    rng = np.random.default_rng(3)
+    adjClose = np.cumprod(
+        1.0 + rng.normal(0.0005, 0.02, (4, 120)), axis=1
+    ) * 100.0
+    gainloss = _gainloss(adjClose)
+    gainloss[np.isnan(gainloss)] = 1.0
+    params = _sma_params()
+    params.update(
+        uptrendSignalMethod="linear_extrapolate",
+        numdaysinfit=20, offset=4, linearFitTarget="prices",
+        minperiod=4, maxperiod=12, incperiod=3,
+    )
+    signal2D = computeSignal2D(adjClose, gainloss, params)
+    trend = linear_extrapolated_trend_2D(
+        adjClose, 4, 12, 3, 20, 4, fit_target="prices"
+    )
+    expected = (adjClose >= trend).astype(float)
+    np.testing.assert_array_equal(signal2D[:, 30:], expected[:, 30:])

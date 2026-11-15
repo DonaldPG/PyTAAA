@@ -388,6 +388,32 @@ def _compute_bh_stats(
     return bh_sharpes, bh_returns, bh_cagrs, bh_drawdowns
 
 
+def compute_beat_buy_hold(
+    portfolio_value: np.ndarray,
+    value: np.ndarray,
+    bh_stats: tuple | None = None,
+) -> tuple[float, float]:
+    """Return the CSV ``beatBuyHoldTest`` and ``beatBuyHoldTest2`` values.
+
+    Uses the same buy-and-hold benchmark and formulas as the Monte
+    Carlo CSV so plots and CSV rows agree.
+
+    Args:
+        portfolio_value: 1-D array of daily portfolio values.
+        value: 2-D array of individual stock values (stocks × days)
+            used to build the buy-and-hold benchmark.
+        bh_stats: Optional precomputed ``_compute_bh_stats(value)``
+            result, to avoid recomputing it.
+
+    Returns:
+        Tuple ``(beatBuyHoldTest, beatBuyHoldTest2)``.
+    """
+    if bh_stats is None:
+        bh_stats = _compute_bh_stats(value)
+    metrics = _compute_metrics(np.asarray(portfolio_value), value, *bh_stats)
+    return metrics["beatBuyHoldTest"], metrics["beatBuyHoldTest2"]
+
+
 def run_monte_carlo_backtest(
     json_fn: str,
     n_trials: int,
@@ -405,6 +431,8 @@ def run_monte_carlo_backtest(
             - ``date_str``: Date string for filenames.
             - ``runnum``: Run identifier string.
             - ``max_plots``: Maximum number of plots to generate (None=unlimited).
+            - ``fixed_weight_method`` (optional): When True, every trial
+              uses the JSON ``stockWeightMethod`` instead of sampling it.
 
     Returns:
         Summary dict with keys:
@@ -413,6 +441,8 @@ def run_monte_carlo_backtest(
             - ``best_final_value``: Portfolio final value at best trial.
             - ``total_trials``: Total number of trials executed.
             - ``output_file``: Path to the CSV output file.
+            - ``failed_trials``: Number of trials that raised an error
+              and were left out of the CSV.
 
     Raises:
         FileNotFoundError: If the symbols file does not exist.
@@ -480,6 +510,8 @@ def run_monte_carlo_backtest(
     best_params: dict = {}
     best_sharpe = -np.inf
     best_iter = 0
+    failed_trials = 0
+    fixed_weight_method = bool(output_paths.get("fixed_weight_method", False))
 
     #######################################################################
     # Main Monte Carlo loop
@@ -501,7 +533,8 @@ def run_monte_carlo_backtest(
         # Generate parameters for this trial
         ###################################################################
         trial_params = generate_random_parameters(
-            hold_months, iter_num, n_trials, params=params
+            hold_months, iter_num, n_trials, params=params,
+            fixed_weight_method=fixed_weight_method,
         )
 
         ###################################################################
@@ -535,6 +568,18 @@ def run_monte_carlo_backtest(
             logger.warning(
                 "Trial %d failed: %s — skipping.", iter_num, exc
             )
+            failed_trials += 1
+            continue
+
+        # A realization that raised internally returns a fallback dict
+        # (buy-and-hold values) tagged with 'error'; keep it out of the
+        # CSV and best-trial selection so it is not mistaken for a result.
+        if "error" in results:
+            logger.warning(
+                "Trial %d failed: %s — skipping.", iter_num, results["error"]
+            )
+            print(f"   Trial {iter_num} FAILED: {results['error']}")
+            failed_trials += 1
             continue
 
         month_value = results.get("monthvalue", value)
@@ -611,4 +656,5 @@ def run_monte_carlo_backtest(
         "best_final_value": float(all_final_values[best_iter]),
         "total_trials": n_trials,
         "output_file": outfilename,
+        "failed_trials": failed_trials,
     }

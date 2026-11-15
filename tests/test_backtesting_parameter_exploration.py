@@ -229,3 +229,120 @@ class TestGenerateRandomParameters:
                 f"iter_num={iter_num}: MA3={p['MA3']} != "
                 f"MA2({p['MA2']}) + MA2offset({p['MA2offset']})"
             )
+
+
+# ---------------------------------------------------------------------------
+# linear_extrapolate scenarios
+# ---------------------------------------------------------------------------
+
+_EXTRAP_PARAMS = dict(
+    _SAMPLE_PARAMS,
+    uptrendSignalMethod="linear_extrapolate",
+    numdaysinfit=50,
+    offset=7,
+    linearFitTarget="channel_mid",
+    stockWeightMethod="abs_sharpe_weight",
+)
+
+
+def _seed(value: int = 5) -> None:
+    import random as _random
+
+    import numpy as _np
+
+    _np.random.seed(value)
+    _random.seed(value)
+
+
+class TestLinearExtrapolateScenario:
+    """Sampling for the linear_extrapolate uptrend method."""
+
+    @pytest.mark.parametrize("method", ["linear_extrapolate", "linear_extrap"])
+    @pytest.mark.parametrize(
+        "symbols_file, expected",
+        [("Naz100_symbols.txt", "naz100_extrap"),
+         ("SP500_Symbols.txt", "sp500_extrap")],
+    )
+    def test_derive_scenario(self, method, symbols_file, expected):
+        """Both method names map to the extrap scenarios."""
+        assert _derive_scenario({
+            "symbols_file": symbols_file,
+            "uptrendSignalMethod": method,
+        }) == expected
+
+    def test_exploration_bounds_and_constraints(self):
+        """Exploration samples valid fit params and both fit targets."""
+        _seed()
+        targets = set()
+        for i in range(200):
+            p = generate_random_parameters(
+                _HOLD_MONTHS, i, 1000, params=_EXTRAP_PARAMS
+            )
+            assert p["paramNumberToVary"] == -999
+            assert isinstance(p["numdaysinfit"], int)
+            assert isinstance(p["offset"], int)
+            assert 10 <= p["numdaysinfit"] <= 150
+            assert 0 <= p["offset"] < p["numdaysinfit"]
+            assert p["monthsToHold"] == _EXTRAP_PARAMS["monthsToHold"]
+            targets.add(p["linearFitTarget"])
+        assert targets == {"channel_mid", "prices"}
+
+    def test_json_exact_reproduces_fit_params(self):
+        """The final trial copies numdaysinfit, offset, linearFitTarget."""
+        p = generate_random_parameters(
+            _HOLD_MONTHS, 9, 10, params=_EXTRAP_PARAMS
+        )
+        assert p["paramNumberToVary"] == -999
+        assert p["numdaysinfit"] == 50
+        assert p["offset"] == 7
+        assert p["linearFitTarget"] == "channel_mid"
+
+    def test_json_plus_one_can_vary_fit_params(self):
+        """JSON+one trials reach choices 13-15 and keep constraints."""
+        _seed()
+        varied = set()
+        for _ in range(300):
+            p = generate_random_parameters(
+                _HOLD_MONTHS, 98, 100, params=_EXTRAP_PARAMS
+            )
+            varied.add(p["paramNumberToVary"])
+            assert 0 <= p["offset"] < p["numdaysinfit"]
+            if p["paramNumberToVary"] == 15:
+                assert p["linearFitTarget"] == "prices"
+            elif p["paramNumberToVary"] != 14:
+                assert p["offset"] == 7
+        assert {13, 14, 15} <= varied
+
+    def test_fixed_weight_method_uses_json_value(self):
+        """--fixed-weight-method keeps the JSON stockWeightMethod."""
+        _seed()
+        methods = {
+            generate_random_parameters(
+                _HOLD_MONTHS, i, 50, params=_EXTRAP_PARAMS,
+                fixed_weight_method=True,
+            )["stockWeightMethod"]
+            for i in range(50)
+        }
+        assert methods == {"abs_sharpe_weight"}
+
+
+class TestNonExtrapRegression:
+    """Non-extrap scenarios are unchanged by the extrap additions."""
+
+    def test_seeded_stream_unchanged(self):
+        """Seeded draws match values captured before the change."""
+        params = dict(_EXTRAP_PARAMS, uptrendSignalMethod="percentileChannels")
+        _seed()
+        trials = [
+            generate_random_parameters([1, 1, 2, 3, 6, 12], i, 25, params)
+            for i in range(26)
+        ]
+        assert [
+            (t["LongPeriod"], t["MA1"], t["MA2"]) for t in trials[:3]
+        ] == [(495, 185, 34), (361, 142, 19), (361, 172, 31)]
+        assert [t["paramNumberToVary"] for t in trials[22:26]] == [
+            10, 10, -999, 3
+        ]
+        for t in trials:
+            assert "numdaysinfit" not in t
+            assert "linearFitTarget" not in t

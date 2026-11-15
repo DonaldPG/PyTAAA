@@ -453,7 +453,12 @@ def execute_single_backtest(
             'hiPct': hiPct,
             'minperiod': validated_params.get('minperiod', 4),
             'maxperiod': validated_params.get('maxperiod', 12),
-            'incperiod': validated_params.get('incperiod', 3)
+            'incperiod': validated_params.get('incperiod', 3),
+            'numdaysinfit': validated_params.get('numdaysinfit', 28),
+            'offset': validated_params.get('offset', 3),
+            'linearFitTarget': validated_params.get(
+                'linearFitTarget', 'channel_mid'
+            ),
         }
         
         # Call computeSignal2D for signal generation
@@ -841,7 +846,8 @@ def execute_single_backtest(
                 monthPctInvested,
                 last_symbols_str,
                 output_dir=None,
-                runnum=runnum
+                runnum=runnum,
+                stock_values=value,
             )
         except Exception as e:
             print(f" ... Warning: Could not generate plot: {e}")

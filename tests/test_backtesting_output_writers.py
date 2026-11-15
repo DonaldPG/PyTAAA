@@ -105,3 +105,28 @@ class TestExportOptimizedParameters:
                 data = json.load(fid)
             assert data["Valuation"]["LongPeriod"] == 412
             assert data["Valuation"]["MA1"] == 264
+
+
+class TestLinearExtrapolateColumns:
+    """CSV columns for the linear_extrapolate fit parameters."""
+
+    def test_header_ends_with_fit_columns(self):
+        """New columns are appended after 'param varied'."""
+        header = get_csv_header().rstrip("\n")
+        assert header.endswith(
+            "param varied,numdaysinfit,offset,linearFitTarget"
+        )
+
+    @pytest.mark.parametrize(
+        "extra",
+        [{}, {"numdaysinfit": 40, "offset": 5, "linearFitTarget": "prices"}],
+    )
+    def test_row_matches_header_width(self, extra):
+        """Rows have one field per header column, with or without keys."""
+        params = {"numberStocksTraded": 6, "paramNumberToVary": -999}
+        params.update(extra)
+        row = format_csv_row("run-x", 3, params, {}).rstrip("\n")
+        header = get_csv_header().rstrip("\n")
+        assert len(row.split(",")) == len(header.split(","))
+        if extra:
+            assert row.endswith(",-999,40,5,prices")

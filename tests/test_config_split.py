@@ -289,6 +289,25 @@ class TestConfigAccessors:
         assert params["MA1"] == 20
         assert params["MA2offset"] == 50  # MA3 - MA2 = 100 - 50
 
+    @pytest.mark.parametrize(
+        "value, expected",
+        [(None, "channel_mid"), ("prices", "prices")],
+    )
+    def test_get_json_params_linear_fit_target(self, value, expected):
+        """linearFitTarget defaults to channel_mid and passes through."""
+        from functions.config_accessors import get_json_params
+
+        config = self._make_config()
+        if value is not None:
+            config["Valuation"]["linearFitTarget"] = value
+        with patch(
+            "functions.config_accessors.config_cache"
+        ) as mock_cache:
+            mock_cache.get.return_value = config
+            params = get_json_params("fake.json")
+
+        assert params["linearFitTarget"] == expected
+
     def test_get_json_params_unknown_time_unit_defaults_to_days(self):
         """Unknown time units should retain the legacy day default."""
         from functions.config_accessors import get_json_params

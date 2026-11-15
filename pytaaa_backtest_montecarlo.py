@@ -9,6 +9,9 @@ Usage:
     uv run python pytaaa_backtest_montecarlo.py --json config.json --trials 3
     uv run python pytaaa_backtest_montecarlo.py --json config.json --max-plots 10
     uv run python pytaaa_backtest_montecarlo.py --json config.json --trials 50 --tag run-01
+    uv run python pytaaa_backtest_montecarlo.py \
+        --json pytaaa_naz100_extrap.json --trials 500 --tag extrap-sig \
+        --fixed-weight-method --seed 20261114
 
 Configuration:
     Requires JSON file with 'Valuation' section containing:
@@ -21,6 +24,13 @@ Options:
     --trials: Override number of Monte Carlo trials
     --max-plots: Limit number of plots generated (default: unlimited)
     --tag: Custom tag for output filenames (overrides auto-generated runnum)
+    --fixed-weight-method/--random-weight-method: Keep the JSON
+        stockWeightMethod for every trial, or sample it (default)
+    --seed: Seed numpy and stdlib random for repeatable runs
+
+For uptrendSignalMethod 'linear_extrapolate' the trials also vary
+numdaysinfit, offset and linearFitTarget.  See
+docs/LINEAR_EXTRAPOLATE_MONTE_CARLO_PLAN.md.
 
 Outputs (in {model_base}/pytaaa_backtest/):
     - CSV: {model_id}_backtest_montecarlo_{date}_{runnum}.csv
@@ -83,7 +93,28 @@ EXIT_DATA_NOT_FOUND = 3
 )
 @click.option(
     "--params-file/--no-params-file", "params_file", default=False, help="Write pyTAAAweb_backtestPortfolioValue.params for last trial (first 3 columns: date, buy and hold, traded)")
-def main(json_fn: str, trials_override: int | None, max_plots: int | None, tag_override: str | None, params_file: bool = False) -> None:
+@click.option(
+    "--fixed-weight-method/--random-weight-method", "fixed_weight_method",
+    default=False,
+    help="Use the JSON stockWeightMethod for every trial "
+         "(default: sample it randomly)",
+)
+@click.option(
+    "--seed", "seed",
+    type=int,
+    default=None,
+    help="Seed numpy and stdlib random number generators for "
+         "repeatable runs",
+)
+def main(
+    json_fn: str,
+    trials_override: int | None,
+    max_plots: int | None,
+    tag_override: str | None,
+    params_file: bool = False,
+    fixed_weight_method: bool = False,
+    seed: int | None = None,
+) -> None:
     """Execute Monte Carlo backtest with JSON configuration.
 
     Examples:
@@ -97,6 +128,17 @@ def main(json_fn: str, trials_override: int | None, max_plots: int | None, tag_o
         print("PyTAAA Monte Carlo Backtest")
         print("=" * 80)
         print(f"Configuration: {json_fn}")
+
+        if seed is not None:
+            import random as _random
+
+            import numpy as _np
+
+            _np.random.seed(seed)
+            _random.seed(seed)
+            print(f"Random seed: {seed}")
+        if fixed_weight_method:
+            print("stockWeightMethod: fixed to JSON value")
 
         # Load configuration
         params = get_json_params(json_fn, verbose=True)
@@ -162,6 +204,7 @@ def main(json_fn: str, trials_override: int | None, max_plots: int | None, tag_o
             "date_str": date_str,
             "runnum": runnum,
             "max_plots": max_plots,
+            "fixed_weight_method": fixed_weight_method,
         }
 
         logger.info(
@@ -179,6 +222,11 @@ def main(json_fn: str, trials_override: int | None, max_plots: int | None, tag_o
             f"Best Sharpe: {results['best_sharpe']:.4f}"
             f" (trial #{results['best_trial']})"
         )
+        if results.get("failed_trials"):
+            print(
+                f"Failed trials (excluded from CSV): "
+                f"{results['failed_trials']}"
+            )
         print(f"Output: {outfilename}")
         print("=" * 80)
 

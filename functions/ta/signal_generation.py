@@ -16,6 +16,122 @@ from functions.ta.channels import dpgchannel_2D, percentileChannel_2D
 
 logger = logging.getLogger(__name__)
 
+# Accepted names for the linear-extrapolation uptrend method. The
+# short form is an alias kept for existing JSON configurations.
+LINEAR_EXTRAPOLATE_METHODS = ("linear_extrapolate", "linear_extrap")
+
+
+LINEAR_FIT_TARGETS = ("channel_mid", "prices")
+
+
+def _rolling_ols_extrapolate(
+    y_in: NDArray[np.floating],
+    numdaysinfit: int,
+    offset: int,
+) -> NDArray[np.floating]:
+    """Rolling least-squares fit extrapolated forward by ``offset`` days.
+
+    For every row and date ``j`` a line is fitted to ``y_in`` over the
+    ``numdaysinfit`` days ending at ``j - offset`` and evaluated at
+    ``j``.
+
+    Args:
+        y_in: Values of shape (n_stocks, n_dates) to fit.
+        numdaysinfit: Number of days in the linear-fit window (>= 2).
+        offset: Number of most recent days excluded from the fit.
+
+    Returns:
+        Array of shape (n_stocks, n_dates) with the extrapolated value.
+        NaN where the fit window is incomplete or contains NaN.
+    """
+    n_stocks, n_days = y_in.shape
+    n = int(numdaysinfit)
+    offset = int(offset)
+    trend = np.full(y_in.shape, np.nan)
+    first_day = n - 1 + offset
+    if n < 2 or offset < 0 or first_day >= n_days:
+        return trend
+
+    #############################################################
+    # Rolling OLS via cumulative sums so every (stock, date) fit
+    # is computed without an explicit loop over dates.
+    #############################################################
+    finite = np.isfinite(y_in)
+    y = np.where(finite, y_in, 0.0)
+    k = np.arange(n_days, dtype=float)
+    zero_col = np.zeros((n_stocks, 1))
+    cum_y = np.concatenate([zero_col, np.cumsum(y, axis=1)], axis=1)
+    cum_ky = np.concatenate([zero_col, np.cumsum(y * k, axis=1)], axis=1)
+    cum_bad = np.concatenate(
+        [zero_col, np.cumsum(~finite, axis=1)], axis=1
+    )
+
+    ends = np.arange(first_day, n_days) - offset  # Last fitted index.
+    starts = ends - n + 1
+    sum_y = cum_y[:, ends + 1] - cum_y[:, starts]
+    # Local abscissa is x = k - start, running 0..n-1 in each window.
+    sum_xy = (cum_ky[:, ends + 1] - cum_ky[:, starts]) - starts * sum_y
+    n_bad = cum_bad[:, ends + 1] - cum_bad[:, starts]
+
+    sum_x = n * (n - 1) / 2.0
+    sum_xx = (n - 1) * n * (2 * n - 1) / 6.0
+    slope = (n * sum_xy - sum_x * sum_y) / (n * sum_xx - sum_x ** 2)
+    intercept = (sum_y - slope * sum_x) / n
+    extrapolated = intercept + slope * (n - 1 + offset)
+    extrapolated[n_bad > 0] = np.nan
+    trend[:, first_day:] = extrapolated
+    return trend
+
+
+def linear_extrapolated_trend_2D(
+    adjClose: NDArray[np.floating],
+    minperiod: int,
+    maxperiod: int,
+    incperiod: int,
+    numdaysinfit: int,
+    offset: int,
+    fit_target: str = "channel_mid",
+) -> NDArray[np.floating]:
+    """Extrapolate a gapped linear trend fit to each date.
+
+    For every stock and date ``j``, a least-squares line is fitted over
+    the ``numdaysinfit`` days ending at ``j - offset``. The most recent
+    ``offset`` days are excluded from the fit; the line is then
+    extrapolated forward to date ``j``. Only data available on date
+    ``j`` is used, so the result has no look-ahead.
+
+    Args:
+        adjClose: Prices of shape (n_stocks, n_dates).
+        minperiod: Minimum channel lookback period in days.
+        maxperiod: Maximum channel lookback period in days.
+        incperiod: Step between channel lookback periods.
+        numdaysinfit: Number of days in the linear-fit window (>= 2).
+        offset: Number of most recent days excluded from the fit.
+        fit_target: ``"channel_mid"`` fits the midpoint of the min/max
+            price channel (``dpgchannel_2D``); ``"prices"`` fits the
+            adjusted closes directly.
+
+    Returns:
+        Array of shape (n_stocks, n_dates) with the extrapolated trend
+        value. NaN where the fit window is incomplete or contains NaN.
+
+    Raises:
+        ValueError: If ``fit_target`` is not a supported value.
+    """
+    if fit_target == "channel_mid":
+        lower, upper = dpgchannel_2D(
+            adjClose, minperiod, maxperiod, incperiod
+        )
+        y = (lower + upper) / 2.0
+    elif fit_target == "prices":
+        y = np.asarray(adjClose, dtype=float)
+    else:
+        raise ValueError(
+            f"Unknown linearFitTarget {fit_target!r}; "
+            f"expected one of {LINEAR_FIT_TARGETS}"
+        )
+    return _rolling_ols_extrapolate(y, numdaysinfit, offset)
+
 
 def computeSignal2D(adjClose: NDArray[np.floating], gainloss: NDArray[np.floating], 
                     params: dict) -> Union[NDArray[np.floating], tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]]:
@@ -35,7 +151,12 @@ def computeSignal2D(adjClose: NDArray[np.floating], gainloss: NDArray[np.floatin
             - MA2offset (int): Offset for middle moving average
             - MA2factor (float): Multiplier for longest MA
             - uptrendSignalMethod (str): Method name ('SMAs', 'HMAs', 
-              'minmaxChannels', 'percentileChannels')
+              'minmaxChannels', 'percentileChannels',
+              'linear_extrapolate' (alias 'linear_extrap'))
+            - numdaysinfit, offset (int): Fit window length and number
+              of excluded recent days for 'linear_extrapolate'
+            - linearFitTarget (str): 'channel_mid' (default) or 'prices'
+              for 'linear_extrapolate'
             - narrowDays, mediumDays, wideDays (list): Channel periods
             - lowPct, hiPct (float): Percentile levels for channels
             
@@ -59,6 +180,9 @@ def computeSignal2D(adjClose: NDArray[np.floating], gainloss: NDArray[np.floatin
         - HMAs method: Same logic as SMAs but uses Hull Moving Averages
         - minmaxChannels: Signal=1 if combined medium+wide channel signals > 0
         - percentileChannels: Signal=1 on crossing above low channel or above high channel
+        - linear_extrapolate: Signal=1 if price >= linear fit of the
+          channel midpoint (excluding the last `offset` days)
+          extrapolated to the current date
         
     Raises:
         No explicit raises, but will fail if params dict is missing required keys
@@ -187,3 +311,23 @@ def computeSignal2D(adjClose: NDArray[np.floating], gainloss: NDArray[np.floatin
         logger.debug("Finished calculating signal2D... mean signal2D = %f", signal2D.mean())
 
         return signal2D, lowChannel, hiChannel
+
+    elif uptrendSignalMethod in LINEAR_EXTRAPOLATE_METHODS:
+        logger.info("Calculating signal2D using '%s' method", uptrendSignalMethod)
+        numdaysinfit = int(params.get('numdaysinfit', 28))
+        offset = int(params.get('offset', 3))
+        fit_target = params.get('linearFitTarget', 'channel_mid')
+        trend = linear_extrapolated_trend_2D(
+            adjClose, minperiod, maxperiod, incperiod, numdaysinfit, offset,
+            fit_target=fit_target,
+        )
+        # Uptrend when today's price is at or above the extrapolated
+        # trend; NaN prices or trends compare False (downtrend).
+        signal2D = (adjClose >= trend).astype(float)
+        for ii in range(adjClose.shape[0]):
+            # Constant share price inserted at the start of a series.
+            index = np.argmax(np.clip(np.abs(gainloss[ii, :]-1), 0, 1e-8)) - 1
+            signal2D[ii, 0:index] = 0
+
+        logger.debug("Finished calculating signal2D... mean signal2D = %f", signal2D.mean())
+        return signal2D
