@@ -139,6 +139,8 @@ def loadQuotes_fromHDF(
         print(" ...inside loadQuotes_fromHDF ... 'try' block successful")
         which_block = 'try'
     except Exception:
+        if os.path.exists(hdf5filename):
+            raise
         print(" ...inside loadQuotes_fromHDF ... top of 'except' block")
         # createHDF( hdf5_directory, symbols_file, listname, json_fn )
         createHDF( hdf_folder, symbols_file, listname, json_fn )
@@ -713,9 +715,216 @@ def getLastDateFromHDF5(
 #     return
 
 
+INCREMENTAL_BASIS_TOL = 1e-4
+
+
+def _build_protected_windows_by_symbol(
+    registry_df: pd.DataFrame,
+) -> dict[str, list[tuple[str, str, bool]]]:
+    """Build symbol -> list of (start_date, end_date, is_halt) tuples."""
+    from functions.hdf_quote_repair import VERIFIED_HALT_WINDOWS
+
+    by_sym: dict[str, list[tuple[str, str, bool]]] = {}
+    if registry_df is not None and not registry_df.empty:
+        for _, row in registry_df.iterrows():
+            by_sym.setdefault(str(row["symbol"]), []).append(
+                (str(row["start_date"]), str(row["end_date"]), False)
+            )
+    for entry in VERIFIED_HALT_WINDOWS:
+        by_sym.setdefault(entry["symbol"], []).append(
+            (entry["start_date"], entry["end_date"], True)
+        )
+    return by_sym
+
+
+def _apply_protected_incremental_update(
+    quote: pd.DataFrame,
+    quoteupdate: pd.DataFrame,
+    current_index_set: set[str],
+    registry_df: pd.DataFrame,
+    end_date_str: str,
+    full_refresh_fetcher: Any = None,
+) -> pd.DataFrame:
+    """Merge incremental Yahoo updates while protecting repaired & non-index data.
+
+    - Checks overlap basis for each current constituent (tol = 1e-4). If a
+      dividend/split shifted Yahoo's basis across the seam, performs a
+      full-column refresh (validating raw protected windows) or fails closed.
+    - When basis matches, preserves stored values on all existing overlap
+      dates inside protected windows and runs cleanspikes only on newly
+      appended dates.
+    - Skips cleanspikes/cleantobeginning/interpolate for non-constituents
+      and sets newly appended dates to NaN for removed symbols.
+    """
+    from functions.TAfunctions import (
+        cleanspikes,
+        cleantobeginning,
+        interpolate,
+    )
+    from functions.hdf_quote_repair import (
+        FLAT_RUN_REJECT_LEN,
+        fetch_yahoo_adj_close,
+        max_consecutive_flat_run,
+    )
+
+    protected_by_sym = _build_protected_windows_by_symbol(registry_df)
+    fetch_fn = full_refresh_fetcher or fetch_yahoo_adj_close
+
+    quote = quote.copy()
+    quote.index = [str(d) for d in quote.index]
+    quoteupdate = quoteupdate.copy()
+    quoteupdate.index = [str(d) for d in quoteupdate.index]
+
+    old_index_set = set(quote.index)
+    full_refreshed_syms: set[str] = set()
+    cleaned_update = quoteupdate.copy()
+
+    # Check incremental overlap basis per current constituent before merge.
+    for sym in list(cleaned_update.columns):
+        if sym == "CASH" or sym not in current_index_set:
+            continue
+        if sym not in quote.columns:
+            continue
+
+        common_dates = [
+            d for d in cleaned_update.index if d in old_index_set
+        ]
+        if not common_dates:
+            continue
+
+        q_old = quote.loc[common_dates, sym].to_numpy(dtype=float)
+        q_new = cleaned_update.loc[common_dates, sym].to_numpy(dtype=float)
+        valid_ov = (
+            np.isfinite(q_old)
+            & (q_old > 0.0)
+            & np.isfinite(q_new)
+            & (q_new > 0.0)
+        )
+        if np.any(valid_ov):
+            max_rel_diff = float(
+                np.max(np.abs(q_new[valid_ov] / q_old[valid_ov] - 1.0))
+            )
+            if max_rel_diff > INCREMENTAL_BASIS_TOL:
+                # Split or dividend adjusted Yahoo's basis across the seam:
+                # refresh the full column consistently or fail closed.
+                refreshed_map = fetch_fn(
+                    [sym], str(quote.index[0]), end_date_str
+                )
+                yf_key = sym.replace(".", "-")
+                refreshed = refreshed_map.get(
+                    yf_key, refreshed_map.get(sym, pd.Series(dtype=float))
+                )
+                if refreshed is None or refreshed.empty:
+                    raise RuntimeError(
+                        f"Incremental basis shift ({max_rel_diff:.6f} > "
+                        f"{INCREMENTAL_BASIS_TOL}) for '{sym}' and "
+                        "full-column refresh returned no data."
+                    )
+                # Validate raw protected windows on the refreshed series.
+                for w_start, w_end, is_halt in protected_by_sym.get(sym, []):
+                    win_dates = [
+                        d
+                        for d in quote.index
+                        if w_start <= d <= w_end
+                    ]
+                    if not win_dates:
+                        continue
+                    missing = [
+                        d
+                        for d in win_dates
+                        if (d not in refreshed.index)
+                        or (not np.isfinite(float(refreshed.loc[d])))
+                        or float(refreshed.loc[d]) <= 0.0
+                    ]
+                    if missing:
+                        raise RuntimeError(
+                            f"Full-column refresh for '{sym}' missing raw "
+                            f"values in protected window [{w_start}, {w_end}]."
+                        )
+                    if not is_halt:
+                        win_vals = refreshed.loc[win_dates].to_numpy(
+                            dtype=float
+                        )
+                        if max_consecutive_flat_run(win_vals) >= (
+                            FLAT_RUN_REJECT_LEN
+                        ):
+                            raise RuntimeError(
+                                f"Full-column refresh for '{sym}' has flat "
+                                f"run in protected window [{w_start}, {w_end}]."
+                            )
+                # Apply refreshed series across combined index.
+                all_idx = sorted(set(quote.index) | set(cleaned_update.index))
+                reindexed = refreshed.reindex(all_idx)
+                quote.loc[quote.index, sym] = reindexed.reindex(
+                    quote.index
+                ).values
+                cleaned_update.loc[cleaned_update.index, sym] = (
+                    reindexed.reindex(cleaned_update.index).values
+                )
+                full_refreshed_syms.add(sym)
+                continue
+
+        # Overlap basis matches: preserve stored values on protected overlap
+        # dates (do not let incremental merge overwrite them).
+        windows = protected_by_sym.get(sym, [])
+        if windows:
+            for d in common_dates:
+                if any(w_s <= d <= w_e for w_s, w_e, _ in windows):
+                    cleaned_update.loc[d, sym] = quote.loc[d, sym]
+
+    updatedquotes = cleaned_update.combine_first(quote)
+    updatedquotes = updatedquotes.sort_index()
+    fresh_date_mask = ~updatedquotes.index.isin(old_index_set)
+
+    # Clean ONLY current constituents (skip non-constituents completely).
+    for sym in list(updatedquotes.columns):
+        if sym == "CASH" or sym not in current_index_set:
+            continue
+        if sym in full_refreshed_syms:
+            # Keep raw refreshed values intact inside protected windows.
+            raw_series = updatedquotes[sym].copy()
+            xupdate = raw_series.to_numpy(dtype=float)
+            xupdate = cleanspikes(xupdate)
+            xupdate = cleantobeginning(xupdate)
+            xupdate = interpolate(xupdate)
+            xupdate = cleantobeginning(xupdate)
+            updatedquotes[sym] = xupdate
+            for w_start, w_end, _ in protected_by_sym.get(sym, []):
+                w_mask = (updatedquotes.index >= w_start) & (
+                    updatedquotes.index <= w_end
+                )
+                updatedquotes.loc[w_mask, sym] = raw_series.loc[w_mask]
+        elif np.any(fresh_date_mask):
+            # Incremental append on unchanged basis: run cleanspikes ONLY on
+            # newly appended dates so historical repaired/halt windows are
+            # never mutated.
+            orig_series = updatedquotes[sym].copy()
+            xupdate = orig_series.to_numpy(dtype=float)
+            xcleaned = cleanspikes(xupdate)
+            xcleaned = interpolate(xcleaned)
+            # Commit cleaned values strictly on fresh dates only.
+            merged_vals = orig_series.to_numpy(dtype=float).copy()
+            merged_vals[fresh_date_mask] = xcleaned[fresh_date_mask]
+            updatedquotes[sym] = merged_vals
+
+    # NaN-out fresh-period dates for symbols removed from the index file.
+    removed_symbols = [
+        s
+        for s in updatedquotes.columns
+        if s not in current_index_set and s != "CASH"
+    ]
+    if removed_symbols and np.any(fresh_date_mask):
+        updatedquotes.loc[fresh_date_mask, removed_symbols] = np.nan
+
+    return updatedquotes
+
+
 def UpdateHDF_yf(
-        symbol_directory: str, symbols_file: str, json_fn: str
-) -> None:
+        symbol_directory: str,
+        symbols_file: str,
+        json_fn: str,
+        commit: bool = True,
+) -> Optional[pd.DataFrame]:
 
     ##
     ##  Update symbols in 'symbols_file' with quotes more recent than last update.
@@ -724,9 +933,54 @@ def UpdateHDF_yf(
 
     print("  ... inside UpdateHDF_yf ...")
 
+    from functions.hdf_lock import (
+        acquire_hdf_lock,
+        atomic_write_hdf,
+        read_repaired_windows,
+    )
+
     # filename = os.path.join(symbol_directory, symbols_file)
     filename = get_symbols_file(json_fn)
     symbols_folder = os.path.split(filename)[0]
+    (_dir_tmp, _fn_tmp) = os.path.split(filename)
+    (_short_tmp, _ext_tmp) = os.path.splitext(_fn_tmp)
+    _listname_guess = (
+        "SP500_Symbols"
+        if _short_tmp == "SP500_Symbols"
+        else ("Naz100_Symbols" if _short_tmp == "Naz100_Symbols" else _short_tmp)
+    )
+    lock_hdf_path = _resolve_hdf5_path(
+        json_fn, os.path.join(symbols_folder, _listname_guess + "_.hdf5")
+    )
+
+    with acquire_hdf_lock(lock_hdf_path):
+        expected_stat = None
+        if os.path.exists(lock_hdf_path):
+            _st = os.stat(lock_hdf_path)
+            expected_stat = (_st.st_mtime_ns, _st.st_size)
+        existing_registry = read_repaired_windows(lock_hdf_path)
+        return _update_hdf_yf_locked(
+            symbol_directory=symbol_directory,
+            symbols_file=symbols_file,
+            json_fn=json_fn,
+            filename=filename,
+            symbols_folder=symbols_folder,
+            expected_stat=expected_stat,
+            existing_registry=existing_registry,
+            commit=commit,
+        )
+
+
+def _update_hdf_yf_locked(
+        symbol_directory: str,
+        symbols_file: str,
+        json_fn: str,
+        filename: str,
+        symbols_folder: str,
+        expected_stat: Optional[Tuple[int, int]],
+        existing_registry: pd.DataFrame,
+        commit: bool = True,
+) -> Optional[pd.DataFrame]:
 
     print("    . UpdateHDF_yf: filename = " + filename)
     print("    . UpdateHDF_yf: json_fn = " + json_fn)
@@ -920,34 +1174,14 @@ def UpdateHDF_yf(
     #quoteupdate = pd.DataFrame( newadjClose.swapaxes(0,1), index=newdates, columns=symbols)
     quoteupdate = pd.DataFrame( newadjClose, index=newdates, columns=symbols)
 
-    updatedquotes = quoteupdate.combine_first( quote )
-
-    ###################
-    from functions.TAfunctions import cleanspikes
-    from functions.TAfunctions import interpolate
-    from functions.TAfunctions import cleantobeginning
-
-    # clean up quotes for missing values and varying starting date
-    #x = quote.as_matrix().swapaxes(0,1)
-    xupdate = updatedquotes.values.T
-    symbolListupdate = list(updatedquotes.columns.values)
-
-    # Clean up input quotes
-    #  - infill interior NaN values using nearest good values to linearly interpolate
-    #  - copy first valid quote to from valid date to all earlier positions
-    #for ii in range(x.shape[0]):
-    for ii,isymbolupdate in enumerate(symbolListupdate):
-
-        #if ii%5 == 0:
-        #    print "  ... progress:  ii, symbol = ", ii, isymbolupdate
-
-        xupdate = updatedquotes[isymbolupdate].values
-        xupdate = cleanspikes(xupdate)
-        xupdate = cleantobeginning(xupdate)
-        xupdate = interpolate(xupdate)
-        xupdate = cleantobeginning(xupdate)
-        updatedquotes[isymbolupdate] = xupdate
-    ###################
+    current_index_set = set(symbols_in_list)
+    updatedquotes = _apply_protected_incremental_update(
+        quote=quote,
+        quoteupdate=quoteupdate,
+        current_index_set=current_index_set,
+        registry_df=existing_registry,
+        end_date_str=str(newquoteslastdate).split(" ")[0],
+    )
 
     if len(new_symbols) > 0 and quotes_NewSymbols is not None:
         print("\n\n\n...quotes_NewSymbols = ", quotes_NewSymbols.info())
@@ -966,45 +1200,6 @@ def UpdateHDF_yf(
 
     updatedquotes['CASH'] = CASHadjClose / 100000.
 
-    ##########################################################################
-    # NaN-out fresh-period prices for symbols removed from the index file.
-    #
-    # When a symbol leaves the index (e.g. PARA after the Skydance merger),
-    # it is removed from SP500_Symbols.txt so it is no longer downloaded by
-    # _return_quotes_array.  However, combine_first(quote) carries its last
-    # stored price forward for any newly-added dates, and the cleaning loop
-    # above then fills trailing NaN with that same constant via interpolate().
-    # The result is that the HDF5 shows a plausible-looking price for the
-    # removed symbol on every fresh date, which may not build a trailing
-    # constant run long enough for detect_infilled_from_df to flag reliably.
-    #
-    # Fix: after cleaning, explicitly set ALL fresh-period dates (dates that
-    # were not already in the old HDF5) to NaN for any symbol in updatedquotes
-    # that is absent from the current index file.  On the next read, the raw
-    # quote DataFrame has NaN for those dates; NaN diffs compare <= CONST_TOL,
-    # so detect_infilled_from_df treats them as a trailing constant/infill run
-    # and marks the symbol inactive.  Crucially, the NaN persists across runs:
-    # combine_first finds NaN in the old HDF5 and NaN in quoteupdate (symbol
-    # absent), and interpolate() can only fill up to the last real value.
-    current_index_set = set(symbols_in_list)
-    removed_symbols = [
-        s for s in updatedquotes.columns
-        if s not in current_index_set and s != "CASH"
-    ]
-    if removed_symbols:
-        # Identify fresh dates: dates present in updatedquotes but absent from
-        # the original quote DataFrame (the pre-update HDF5 snapshot).
-        old_index_set = set(quote.index)
-        fresh_date_mask = ~updatedquotes.index.isin(old_index_set)
-        n_fresh = int(fresh_date_mask.sum())
-        if n_fresh > 0:
-            print(
-                f"\n ... UpdateHDF_yf: NaN-ing {n_fresh} fresh date(s) "
-                f"for {len(removed_symbols)} symbol(s) no longer in index: "
-                f"{removed_symbols}"
-            )
-            updatedquotes.loc[fresh_date_mask, removed_symbols] = np.nan
-
     # set up to write quotes to disk.
     # dirname = os.path.join( os.getcwd(), "symbols" )
 
@@ -1016,15 +1211,21 @@ def UpdateHDF_yf(
     print("\n\n ... hdf_folder = " + hdf_folder)
     print("hdf5 filename = ",hdf5filename)
     print("listname = ",listname)
-    #updatedquotes.to_hdf( hdf5filename, listname, mode='a',format='table',append=False,complevel=5,complib='blosc')
-    updatedquotes.to_hdf(
-        hdf5filename, key=listname,
-        mode='a',format='table',
-        append=False, complevel=5, complib='blosc'
+    if not commit:
+        print(" ... UpdateHDF_yf staged in memory (commit=False)...")
+        return updatedquotes
+
+    from functions.hdf_lock import atomic_write_hdf
+
+    atomic_write_hdf(
+        hdf5_path=hdf5filename,
+        target_key=listname,
+        target_df=updatedquotes,
+        expected_stat=expected_stat,
     )
     print(" ... UpdateHDF_yf completed...")
 
-    return
+    return None
 
 
 # """

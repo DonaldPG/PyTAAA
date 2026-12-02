@@ -93,6 +93,7 @@ def load_quotes_for_analysis(
     #      active_mask with all-True (always eligible for allocation).
     infill_df = detect_infilled_from_df(quote)
     active_mask = ~infill_df.values.T  # Shape: (n_stocks, n_days)
+    active_mask &= np.isfinite(quote.values.T)
 
     if 'CASH' in symbols:
         # Case (a): CASH came from the HDF5; force its row active.

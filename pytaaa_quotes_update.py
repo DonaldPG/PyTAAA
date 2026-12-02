@@ -1,8 +1,10 @@
+import os
+import sys
 import click
 
-import os
 from functions.GetParams import get_symbols_file, get_json_params
 from functions.clean_quote_data import fix_quotes
+from functions.hdf_quote_repair import repair_hdf_quotes, resolve_hdf_target
 from functions.readSymbols import get_symbols_changes
 
 
@@ -47,17 +49,108 @@ def start_quote_update(json_fn):
 
 @click.command()
 @click.option(
-	'--json', 'json_fn',
-	type=click.Path(exists=True),
-	help='Path to the JSON file with PyTAAA parameters'
+    "--json",
+    "json_fn",
+    type=click.Path(exists=True),
+    help="Path to the JSON file with PyTAAA parameters",
 )
+@click.option(
+    "--repair-hdf",
+    is_flag=True,
+    default=False,
+    help="Run standalone fail-closed HDF5 quote repair (no pre-repair update).",
+)
+@click.option(
+    "--scan-csv",
+    type=click.Path(exists=True),
+    default=None,
+    help="Mode A holdings-scan CSV; omitted triggers Mode B general HDF5 scan.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Strictly read-only dry run; writes only audit reports to --audit-dir.",
+)
+@click.option(
+    "--override-csv",
+    type=click.Path(exists=True),
+    default=None,
+    help="Optional Tier 2 override CSV (symbol,date,adj_close,source_citation).",
+)
+@click.option(
+    "--symbols",
+    type=str,
+    default=None,
+    help="Optional comma-separated subset of symbols to repair.",
+)
+@click.option(
+    "--audit-dir",
+    type=click.Path(),
+    default="./repair_audit",
+    show_default=True,
+    help="Directory for repair audit CSV/JSON artifacts.",
+)
+@click.option(
+    "--force-overwrite",
+    is_flag=True,
+    default=False,
+    help="Allow overwriting windows already in /_pytaaa_repaired_windows.",
+)
+def main(
+    json_fn,
+    repair_hdf,
+    scan_csv,
+    dry_run,
+    override_csv,
+    symbols,
+    audit_dir,
+    force_overwrite,
+):
+    if not json_fn:
+        click.echo(
+            "Please specify a JSON file with PyTAAA parameters using the "
+            "--json tag."
+        )
+        return
 
+    if repair_hdf:
+        symbols_filter = (
+            {s.strip() for s in symbols.split(",") if s.strip()}
+            if symbols
+            else None
+        )
+        try:
+            hdf5_path, target_key, symbols_file = resolve_hdf_target(json_fn)
+            result = repair_hdf_quotes(
+                hdf5_path=hdf5_path,
+                target_key=target_key,
+                symbols_file=symbols_file,
+                scan_csv_path=scan_csv,
+                override_csv_path=override_csv,
+                symbols_filter=symbols_filter,
+                dry_run=dry_run,
+                audit_dir=audit_dir,
+                force_overwrite=force_overwrite,
+            )
+        except Exception as exc:  # noqa: BLE001
+            click.echo(f"HDF5 quote repair failed: {exc}", err=True)
+            sys.exit(1)
 
-def main(json_fn):
-    if json_fn:
-        start_quote_update(json_fn)
-    else:
-        click.echo('Please specify a JSON file with PyTAAA parameters using the --json tag.')
+        click.echo(
+            f"HDF5 repair {'(dry-run) ' if dry_run else ''}complete: "
+            f"total={result.total_incidents}, "
+            f"repaired={result.repaired_count}, "
+            f"verified_halts={result.verified_halt_count}, "
+            f"unresolved={result.unresolved_count}"
+        )
+        click.echo(f"Audit CSV: {result.audit_csv_path}")
+        click.echo(f"Unresolved CSV: {result.unresolved_csv_path}")
+        if result.exit_code != 0:
+            sys.exit(result.exit_code)
+        return
+
+    start_quote_update(json_fn)
 
 
 if __name__ == '__main__':
