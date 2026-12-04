@@ -716,6 +716,87 @@ def getLastDateFromHDF5(
 
 
 INCREMENTAL_BASIS_TOL = 1e-4
+INCREMENTAL_OVERLAP_DAYS = 14
+NEW_SYMBOL_BUFFER_DAYS = 10
+
+
+def _parse_iso_date(value: Any) -> datetime.date:
+    """Parse a date string or datetime/date object into ``datetime.date``."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    date_part = str(value).strip().split(" ")[0]
+    return datetime.date.fromisoformat(date_part)
+
+
+def _compute_incremental_start_date(
+    hdf_first_date: datetime.date,
+    lastdate: Any,
+    overlap_days: int = INCREMENTAL_OVERLAP_DAYS,
+) -> datetime.date:
+    """Return incremental download start date with 14-day overlap."""
+    last_dt = _parse_iso_date(lastdate)
+    return max(hdf_first_date, last_dt - datetime.timedelta(days=overlap_days))
+
+
+def _compute_new_symbol_start_date(
+    hdf_first_date: datetime.date,
+    buffer_days: int = NEW_SYMBOL_BUFFER_DAYS,
+) -> datetime.date:
+    """Return history start date for newly added symbols."""
+    return hdf_first_date - datetime.timedelta(days=buffer_days)
+
+
+def _normalize_yf_adj_close_frame(
+    data: Any, requested_tickers: list[str]
+) -> Tuple[np.ndarray, list[str], list[str]]:
+    """Normalize ``yf.download`` Adj Close output to 2D array + stored names.
+
+    Maps Yahoo hyphenated tickers (e.g. ``BRK-B``) back to stored ticker
+    names (e.g. ``BRK.B``), wraps single-ticker Series into 2D frames,
+    and fills any missing ticker columns with ``np.nan``.
+    """
+    if data is None or getattr(data, "empty", False):
+        return np.empty((0, len(requested_tickers)), dtype=float), list(
+            requested_tickers
+        ), []
+
+    if isinstance(data.columns, pd.MultiIndex):
+        lvl0 = set(data.columns.get_level_values(0))
+        if "Adj Close" not in lvl0:
+            raise RuntimeError(
+                "yfinance download missing required 'Adj Close' field."
+            )
+        adj_raw = data["Adj Close"]
+    else:
+        if "Adj Close" not in data.columns:
+            raise RuntimeError(
+                "yfinance download missing required 'Adj Close' field."
+            )
+        adj_raw = data["Adj Close"]
+
+    yf_to_stored = {t.replace(".", "-"): t for t in requested_tickers}
+    if isinstance(adj_raw, pd.Series):
+        col_name = (
+            requested_tickers[0]
+            if len(requested_tickers) == 1
+            else str(adj_raw.name)
+        )
+        adj_df = adj_raw.to_frame(name=yf_to_stored.get(col_name, col_name))
+    else:
+        adj_df = adj_raw.copy()
+        adj_df.columns = [
+            yf_to_stored.get(str(c), str(c)) for c in adj_df.columns
+        ]
+
+    # Align strictly to requested_tickers, filling missing tickers with NaN.
+    adj_df = adj_df.reindex(columns=list(requested_tickers))
+    newdates = [str(d).split(" ")[0] for d in adj_df.index]
+    arr = np.asarray(adj_df.to_numpy(dtype=float))
+    if arr.ndim == 1:
+        arr = arr.reshape(arr.size, 1)
+    return arr, [str(s) for s in requested_tickers], newdates
 
 
 def _build_protected_windows_by_symbol(
@@ -744,23 +825,30 @@ def _apply_protected_incremental_update(
     registry_df: pd.DataFrame,
     end_date_str: str,
     full_refresh_fetcher: Any = None,
-) -> pd.DataFrame:
+    exit_grace_df: Optional[pd.DataFrame] = None,
+    return_grace: bool = False,
+) -> Any:
     """Merge incremental Yahoo updates while protecting repaired & non-index data.
 
-    - Checks overlap basis for each current constituent (tol = 1e-4). If a
-      dividend/split shifted Yahoo's basis across the seam, performs a
-      full-column refresh (validating raw protected windows) or fails closed.
+    - Checks overlap basis for each current constituent AND active grace
+      symbol (tol = 1e-4). If a dividend/split shifted Yahoo's basis across
+      the seam, performs a full-column refresh (validating raw protected
+      windows); fails closed for constituents, isolates 404/empty failures
+      for grace symbols.
     - When basis matches, preserves stored values on all existing overlap
       dates inside protected windows and runs cleanspikes only on newly
       appended dates.
-    - Skips cleanspikes/cleantobeginning/interpolate for non-constituents
-      and sets newly appended dates to NaN for removed symbols.
+    - Skips cleanspikes/cleantobeginning/interpolate for non-constituents,
+      keeps active grace symbols populated through ``exit_date`` (first
+      trading day >= ``exit_month_prefix``), NaNs dates strictly >
+      ``exit_date``, and marks retired grace rows ``status="retired"``.
     """
     from functions.TAfunctions import (
         cleanspikes,
         cleantobeginning,
         interpolate,
     )
+    from functions.hdf_lock import empty_exit_grace_df
     from functions.hdf_quote_repair import (
         FLAT_RUN_REJECT_LEN,
         fetch_yahoo_adj_close,
@@ -770,6 +858,21 @@ def _apply_protected_incremental_update(
     protected_by_sym = _build_protected_windows_by_symbol(registry_df)
     fetch_fn = full_refresh_fetcher or fetch_yahoo_adj_close
 
+    updated_grace = (
+        exit_grace_df.copy()
+        if exit_grace_df is not None
+        else empty_exit_grace_df()
+    )
+    active_grace_prefix: dict[str, str] = {}
+    if not updated_grace.empty:
+        for _, row in updated_grace.iterrows():
+            if str(row["status"]) == "active":
+                active_grace_prefix[str(row["symbol"])] = str(
+                    row["exit_month_prefix"]
+                )
+    active_grace_set = set(active_grace_prefix.keys())
+    active_download_set = current_index_set | active_grace_set
+
     quote = quote.copy()
     quote.index = [str(d) for d in quote.index]
     quoteupdate = quoteupdate.copy()
@@ -777,12 +880,27 @@ def _apply_protected_incremental_update(
 
     old_index_set = set(quote.index)
     full_refreshed_syms: set[str] = set()
+    failed_grace_syms: set[str] = set()
     cleaned_update = quoteupdate.copy()
 
-    # Check incremental overlap basis per current constituent before merge.
+    # Check incremental overlap basis per current constituent & grace symbol.
     for sym in list(cleaned_update.columns):
-        if sym == "CASH" or sym not in current_index_set:
+        if sym == "CASH" or sym not in active_download_set:
             continue
+        is_grace = sym in active_grace_set and sym not in current_index_set
+
+        if is_grace:
+            # Failure isolation: all-NaN Yahoo response for delisted grace sym.
+            col_vals = cleaned_update[sym].to_numpy(dtype=float)
+            if not np.any(np.isfinite(col_vals) & (col_vals > 0.0)):
+                print(
+                    f" ... WARNING: grace symbol '{sym}' returned no valid "
+                    "Yahoo data; preserving stored history."
+                )
+                failed_grace_syms.add(sym)
+                cleaned_update = cleaned_update.drop(columns=[sym])
+                continue
+
         if sym not in quote.columns:
             continue
 
@@ -806,15 +924,35 @@ def _apply_protected_incremental_update(
             )
             if max_rel_diff > INCREMENTAL_BASIS_TOL:
                 # Split or dividend adjusted Yahoo's basis across the seam:
-                # refresh the full column consistently or fail closed.
-                refreshed_map = fetch_fn(
-                    [sym], str(quote.index[0]), end_date_str
-                )
+                # refresh the full column consistently or fail closed
+                # (grace symbols isolate failures cleanly).
+                try:
+                    refreshed_map = fetch_fn(
+                        [sym], str(quote.index[0]), end_date_str
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if is_grace:
+                        print(
+                            f" ... WARNING: grace symbol '{sym}' full refresh "
+                            f"failed ({exc}); preserving stored history."
+                        )
+                        failed_grace_syms.add(sym)
+                        cleaned_update = cleaned_update.drop(columns=[sym])
+                        continue
+                    raise
                 yf_key = sym.replace(".", "-")
                 refreshed = refreshed_map.get(
                     yf_key, refreshed_map.get(sym, pd.Series(dtype=float))
                 )
                 if refreshed is None or refreshed.empty:
+                    if is_grace:
+                        print(
+                            f" ... WARNING: grace symbol '{sym}' full refresh "
+                            "returned empty; preserving stored history."
+                        )
+                        failed_grace_syms.add(sym)
+                        cleaned_update = cleaned_update.drop(columns=[sym])
+                        continue
                     raise RuntimeError(
                         f"Incremental basis shift ({max_rel_diff:.6f} > "
                         f"{INCREMENTAL_BASIS_TOL}) for '{sym}' and "
@@ -872,16 +1010,22 @@ def _apply_protected_incremental_update(
                 if any(w_s <= d <= w_e for w_s, w_e, _ in windows):
                     cleaned_update.loc[d, sym] = quote.loc[d, sym]
 
+    # Mark any grace symbols completely absent from quoteupdate as failed.
+    for g_sym in active_grace_set:
+        if g_sym not in cleaned_update.columns:
+            failed_grace_syms.add(g_sym)
+
     updatedquotes = cleaned_update.combine_first(quote)
     updatedquotes = updatedquotes.sort_index()
     fresh_date_mask = ~updatedquotes.index.isin(old_index_set)
 
-    # Clean ONLY current constituents (skip non-constituents completely).
+    # Clean ONLY current constituents & healthy active grace symbols.
     for sym in list(updatedquotes.columns):
-        if sym == "CASH" or sym not in current_index_set:
+        if sym == "CASH" or sym not in active_download_set:
+            continue
+        if sym in failed_grace_syms:
             continue
         if sym in full_refreshed_syms:
-            # Keep raw refreshed values intact inside protected windows.
             raw_series = updatedquotes[sym].copy()
             xupdate = raw_series.to_numpy(dtype=float)
             xupdate = cleanspikes(xupdate)
@@ -895,27 +1039,48 @@ def _apply_protected_incremental_update(
                 )
                 updatedquotes.loc[w_mask, sym] = raw_series.loc[w_mask]
         elif np.any(fresh_date_mask):
-            # Incremental append on unchanged basis: run cleanspikes ONLY on
-            # newly appended dates so historical repaired/halt windows are
-            # never mutated.
             orig_series = updatedquotes[sym].copy()
             xupdate = orig_series.to_numpy(dtype=float)
             xcleaned = cleanspikes(xupdate)
             xcleaned = interpolate(xcleaned)
-            # Commit cleaned values strictly on fresh dates only.
             merged_vals = orig_series.to_numpy(dtype=float).copy()
             merged_vals[fresh_date_mask] = xcleaned[fresh_date_mask]
             updatedquotes[sym] = merged_vals
 
-    # NaN-out fresh-period dates for symbols removed from the index file.
+    # Apply exit-date retirement for active grace symbols:
+    # - Keep dates <= exit_date; NaN dates strictly > exit_date; mark retired.
+    retired_grace_syms: set[str] = set()
+    all_dates_list = [str(d) for d in updatedquotes.index]
+    for g_sym, exit_prefix in active_grace_prefix.items():
+        if g_sym not in updatedquotes.columns:
+            continue
+        if g_sym in failed_grace_syms and np.any(fresh_date_mask):
+            updatedquotes.loc[fresh_date_mask, g_sym] = np.nan
+        exit_candidates = [d for d in all_dates_list if d >= exit_prefix]
+        if exit_candidates:
+            exit_date = min(exit_candidates)
+            post_exit_mask = updatedquotes.index > exit_date
+            if np.any(post_exit_mask):
+                updatedquotes.loc[post_exit_mask, g_sym] = np.nan
+            retired_grace_syms.add(g_sym)
+
+    if retired_grace_syms and not updated_grace.empty:
+        ret_mask = updated_grace["symbol"].isin(retired_grace_syms)
+        updated_grace.loc[ret_mask, "status"] = "retired"
+
+    # NaN-out fresh-period dates for non-constituents NOT in active grace.
     removed_symbols = [
         s
         for s in updatedquotes.columns
-        if s not in current_index_set and s != "CASH"
+        if s not in current_index_set
+        and s not in active_grace_set
+        and s != "CASH"
     ]
     if removed_symbols and np.any(fresh_date_mask):
         updatedquotes.loc[fresh_date_mask, removed_symbols] = np.nan
 
+    if return_grace:
+        return updatedquotes, updated_grace
     return updatedquotes
 
 
@@ -924,6 +1089,8 @@ def UpdateHDF_yf(
         symbols_file: str,
         json_fn: str,
         commit: bool = True,
+        removed_tickers: Optional[list[str]] = None,
+        added_tickers: Optional[list[str]] = None,
 ) -> Optional[pd.DataFrame]:
 
     ##
@@ -935,7 +1102,7 @@ def UpdateHDF_yf(
 
     from functions.hdf_lock import (
         acquire_hdf_lock,
-        atomic_write_hdf,
+        read_exit_grace,
         read_repaired_windows,
     )
 
@@ -944,11 +1111,13 @@ def UpdateHDF_yf(
     symbols_folder = os.path.split(filename)[0]
     (_dir_tmp, _fn_tmp) = os.path.split(filename)
     (_short_tmp, _ext_tmp) = os.path.splitext(_fn_tmp)
-    _listname_guess = (
-        "SP500_Symbols"
-        if _short_tmp == "SP500_Symbols"
-        else ("Naz100_Symbols" if _short_tmp == "Naz100_Symbols" else _short_tmp)
-    )
+    _short_lower = _short_tmp.lower()
+    if _short_lower == "sp500_symbols":
+        _listname_guess = "SP500_Symbols"
+    elif _short_lower == "naz100_symbols":
+        _listname_guess = "Naz100_Symbols"
+    else:
+        _listname_guess = _short_tmp
     lock_hdf_path = _resolve_hdf5_path(
         json_fn, os.path.join(symbols_folder, _listname_guess + "_.hdf5")
     )
@@ -959,6 +1128,7 @@ def UpdateHDF_yf(
             _st = os.stat(lock_hdf_path)
             expected_stat = (_st.st_mtime_ns, _st.st_size)
         existing_registry = read_repaired_windows(lock_hdf_path)
+        existing_exit_grace = read_exit_grace(lock_hdf_path)
         return _update_hdf_yf_locked(
             symbol_directory=symbol_directory,
             symbols_file=symbols_file,
@@ -967,7 +1137,10 @@ def UpdateHDF_yf(
             symbols_folder=symbols_folder,
             expected_stat=expected_stat,
             existing_registry=existing_registry,
+            existing_exit_grace=existing_exit_grace,
             commit=commit,
+            removed_tickers=removed_tickers,
+            added_tickers=added_tickers,
         )
 
 
@@ -979,7 +1152,10 @@ def _update_hdf_yf_locked(
         symbols_folder: str,
         expected_stat: Optional[Tuple[int, int]],
         existing_registry: pd.DataFrame,
+        existing_exit_grace: Optional[pd.DataFrame] = None,
         commit: bool = True,
+        removed_tickers: Optional[list[str]] = None,
+        added_tickers: Optional[list[str]] = None,
 ) -> Optional[pd.DataFrame]:
 
     print("    . UpdateHDF_yf: filename = " + filename)
@@ -992,19 +1168,15 @@ def _update_hdf_yf_locked(
     def _return_quotes_array(
             filename: str, json_fn: str,
             start_date: Any = "2018-01-01",
-            end_date: Optional[Any] = None
+            end_date: Optional[Any] = None,
+            tickers: Optional[list[str]] = None,
     ) -> Tuple[np.ndarray, list[str], list[str]]:
         ###
-        ### get quotes from yahoo_fix. return quotes, symbols, dates
-        ### as numpy arrays
+        ### get quotes from yfinance. return quotes, symbols, dates
+        ### as normalized 2D numpy arrays
         ###
         import datetime
-        # from functions.readSymbols import readSymbolList
         from functions.readSymbols import read_symbols_list_web
-
-        #from pandas_datareader import data as pdr
-        #import functions.fix_yahoo_finance as yf
-        #yf.pdr_override() # <== that's all it takes :-)
         import yfinance as yf
 
         # yfinance>=1.x no longer exposes yf.shared; keep compatibility.
@@ -1012,44 +1184,32 @@ def _update_hdf_yf_locked(
         if yf_shared is not None and hasattr(yf_shared, "_EXCHANGE_TIMEOUT"):
             yf_shared._EXCHANGE_TIMEOUT = 13  # in seconds
 
-        # read symbols list
-        # symbols = readSymbolList(filename, json_fn, verbose=True)
-        _, symbols = read_symbols_list_web(json_fn, verbose=False)
+        if tickers is not None:
+            requested_symbols = [str(s) for s in tickers]
+        else:
+            _, web_syms = read_symbols_list_web(
+                json_fn, verbose=False, write_files=False
+            )
+            requested_symbols = [str(s) for s in web_syms]
 
-        if end_date == None:
+        if not requested_symbols:
+            return np.empty((0, 0), dtype=float), [], []
+
+        if end_date is None:
             end_date = str(datetime.datetime.now()).split(' ')[0]
-        # data = pdr.get_data_yahoo(symbols, start=start_date, end=end_date)
-        # data = yf.download(symbols, start=start_date, end=end_date)
-        
+
+        yf_tickers = [s.replace(".", "-") for s in requested_symbols]
+        download_arg: Any = (
+            yf_tickers[0] if len(yf_tickers) == 1 else yf_tickers
+        )
         data = yf.download(
-            symbols, start=start_date, end=end_date, auto_adjust=False,
+            download_arg, start=start_date, end=end_date, auto_adjust=False,
             repair=True, timeout=20
         )
         if data is None:
             raise RuntimeError("yfinance download returned None")
 
-        adj_close = data['Adj Close']
-        try:
-            # for multiple symbols
-            symbolList = adj_close.columns
-        except Exception:
-            # for single symbol
-            symbolList = symbols
-        datearray = adj_close.index
-        x = np.asarray(adj_close.values)
-        newdates = []
-        for i in range(datearray.shape[0]):
-            newdates.append(str(datearray[i]).split(' ')[0])
-        newdates = np.array(newdates)
-
-        if x.ndim==1:
-            x = x.reshape(x.size, 1)
-
-        # ensure values are strings
-        symbolList = [str(s) for s in symbolList]
-        newdates = [str(s) for s in newdates]
-
-        return cast(np.ndarray, x), symbolList, newdates
+        return _normalize_yf_adj_close_frame(data, requested_symbols)
 
     # get last date in hdf5 archive
     #from datetime import datetime
@@ -1072,123 +1232,129 @@ def _update_hdf_yf_locked(
     ## Make a plot showing all symbols in list
     ##
 
-    # locate symbols added to list that aren't in HDF5 file
-    # symbols_in_list = readSymbolList(filename, json_fn, verbose=False)
-    _, symbols_in_list = read_symbols_list_web(json_fn, verbose=True)
-    #symbols_in_HDF5 = list(quote.columns.values)
-    #new_symbols = [x for x in symbols_in_list if x  not in symbols_in_HDF5]
+    # Side-effect-free read of current constituents (never bypasses journal).
+    _, symbols_in_list = read_symbols_list_web(
+        json_fn, verbose=True, write_files=False
+    )
+    symbols_in_list = [str(s) for s in symbols_in_list]
+    current_index_set = set(symbols_in_list)
     symbols_in_HDF5 = [str(s) for s in quote.columns.values]
-    print("\n ... symbols_in_HDF5 = "+str(symbols_in_HDF5))
-    new_symbols = [str(x) for x in symbols_in_list if str(x) not in symbols_in_HDF5]
-    print(" ... new_symbols = "+str(new_symbols))
+    new_symbols = [s for s in symbols_in_list if s not in symbols_in_HDF5]
+    if added_tickers:
+        for t in added_tickers:
+            t_str = str(t)
+            if t_str not in symbols_in_HDF5 and t_str not in new_symbols:
+                new_symbols.append(t_str)
+    print(" ... new_symbols = " + str(new_symbols))
 
+    # Merge durable pending removals + explicit removed_tickers into exit_grace.
+    from functions.GetParams import get_json_params
+    from functions.hdf_lock import (
+        clear_pending_removals,
+        empty_exit_grace_df,
+        merge_exit_grace,
+        read_pending_removals,
+    )
+
+    try:
+        params_cfg = get_json_params(json_fn) or {}
+        months_to_hold = int(params_cfg.get("monthsToHold", 1))
+    except Exception:
+        months_to_hold = 1
+    today_iso = datetime.date.today().isoformat()
+    pending_events = read_pending_removals(symbols_folder)
+    explicit_events = [
+        (str(t), today_iso) for t in (removed_tickers or [])
+    ]
+    merged_exit_grace = merge_exit_grace(
+        existing=(
+            existing_exit_grace
+            if existing_exit_grace is not None
+            else empty_exit_grace_df()
+        ),
+        removed_events=pending_events + explicit_events,
+        current_index_set=current_index_set,
+        months_to_hold=months_to_hold,
+    )
+    active_grace_symbols = (
+        {
+            str(r["symbol"])
+            for _, r in merged_exit_grace.iterrows()
+            if str(r["status"]) == "active"
+        }
+        if not merged_exit_grace.empty
+        else set()
+    )
+
+    hdf_first_date = _parse_iso_date(quote.index[0])
+    today = datetime.datetime.now()
+    tomorrow = (today + timedelta(days=1)).date()
     quotes_NewSymbols: Optional[pd.DataFrame] = None
 
-    # write new symbols to temporary file
     if len(new_symbols) > 0:
-        # write new symbols to temporary file
-        tempfilename = os.path.join(symbol_directory, "newsymbols_tempfile.txt")
-        #OUTFILE = open(tempfilename,"w")
-        with open(tempfilename,"w") as OUTFILE:
-            for i,isymbol in enumerate(new_symbols):
-                print("i, new symbol = " + str(i) + ", " + isymbol)
-                OUTFILE.write(str(isymbol) + "\n")
+        newquotesfirstdate = _compute_new_symbol_start_date(hdf_first_date)
+        newquoteslastdate = tomorrow
 
-        newquotesfirstdate = datetime.date(1991,1,1)
-        newquoteslastdate = datetime.date.today()
-
-        # print dates to be used
         print("dates for new symbol found = ", newquotesfirstdate, newquoteslastdate)
-        print("newquotesfirstdate, newquoteslastdate = ", newquotesfirstdate, newquoteslastdate)
-
-        #newadjClose, newsymbols, newdatearray = arrayFromQuotesForList(tempfilename, newquotesfirstdate, newquoteslastdate)
         newadjClose, newsymbols, newdatearray = _return_quotes_array(
-            tempfilename, json_fn,
+            filename, json_fn,
             start_date=newquotesfirstdate,
-            end_date=newquoteslastdate
+            end_date=newquoteslastdate,
+            tickers=new_symbols,
         )
 
-        if type(newdatearray) == list:
-            newdatearray = np.array(newdatearray)
-        print(" newadjClose.shape = ", newadjClose.shape)
-        print(" len(newsymbols) = ", len(newsymbols))
-        print(" len(newdatearray) = ", len(newdatearray))
-        print(" security values check: ",newadjClose[np.isnan(newadjClose)].shape)
-
-        #newdates = []
-        #for i in range(newdatearray.shape[0]):
-        #    newdates.append(str(newdatearray[i]))
         newdates = [str(s) for s in newdatearray]
         newsymbols = [str(s) for s in newsymbols]
-
-        #quotes_NewSymbols = pd.DataFrame(newadjClose, [symbols,newdates], dtype=float)
-        print("newadjClose.shape = ", newadjClose)
-        print('newsymbols = ', newsymbols)
-        print('newdatearray = ', newdatearray)
-        if newadjClose.shape[1] == len(newdates):
-            quotes_NewSymbols = pd.DataFrame(newadjClose.swapaxes(0,1), index=newdates, columns=newsymbols)
-        else:
-            quotes_NewSymbols = pd.DataFrame(newadjClose, index=newdates, columns=newsymbols)
-        # """
-        # if newadjClose.ndim > 1:
-        #     quotes_NewSymbols = pd.DataFrame(newadjClose.swapaxes(0,1), index=newdates, columns=newsymbols)
-        # else:
-        #     quotes_NewSymbols = pd.DataFrame(newadjClose, index=newdates, columns=newsymbols)
-        # """
+        if len(newdates) > 0:
+            quotes_NewSymbols = pd.DataFrame(
+                newadjClose, index=newdates, columns=newsymbols
+            )
 
     ##
-    ## Get quotes for each symbol in list
-    ## process dates.
-    ## Clean up quotes.
-    ## Make a plot showing all symbols in list
+    ## Get incremental quotes with 14-day overlap for basis-shift detection.
     ##
-
-    if type(lastdate) == str:
-        newquotesfirstdate = datetime.date(*[int(val) for val in lastdate.split('-')])
-    else:
-        if datetime.datetime.now().weekday() < 5:
-            newquotesfirstdate = lastdate
-        else:
-            newquotesfirstdate = datearray[0]
-
-    today = datetime.datetime.now()
-    tomorrow = today + timedelta( days=1 )
+    newquotesfirstdate = _compute_incremental_start_date(
+        hdf_first_date, lastdate
+    )
     newquoteslastdate = tomorrow
 
-
-    #newadjClose, symbols, newdatearray = arrayFromQuotesForList(filename, newquotesfirstdate, newquoteslastdate)
+    download_tickers = sorted(current_index_set | active_grace_symbols)
     newadjClose, symbols, newdatearray = _return_quotes_array(
         filename, json_fn,
         start_date=newquotesfirstdate,
-        end_date=newquoteslastdate
+        end_date=newquoteslastdate,
+        tickers=download_tickers,
     )
 
     print(" ...inside UpdateSymbols_inHDF5... newadjClose.shape =  ",newadjClose.shape)
     print(" ...inside UpdateSymbols_inHDF5...    quote.shape =  ",quote.shape)
 
-    #newdates = []
-    #for i in range(len(newdatearray)):
-    #    newdates.append(str(newdatearray[i]))
     newdates = [str(s) for s in newdatearray]
-    newsymbols = [str(s) for s in symbols]
-    #quoteupdate = pd.DataFrame( newadjClose.swapaxes(0,1), index=newdates, columns=symbols)
-    quoteupdate = pd.DataFrame( newadjClose, index=newdates, columns=symbols)
+    quoteupdate = pd.DataFrame(newadjClose, index=newdates, columns=symbols)
 
-    current_index_set = set(symbols_in_list)
-    updatedquotes = _apply_protected_incremental_update(
+    updatedquotes, updated_exit_grace = _apply_protected_incremental_update(
         quote=quote,
         quoteupdate=quoteupdate,
         current_index_set=current_index_set,
         registry_df=existing_registry,
         end_date_str=str(newquoteslastdate).split(" ")[0],
+        exit_grace_df=merged_exit_grace,
+        return_grace=True,
     )
 
     if len(new_symbols) > 0 and quotes_NewSymbols is not None:
-        print("\n\n\n...quotes_NewSymbols = ", quotes_NewSymbols.info())
-        print("\n\n\n...updatedquotes = ", updatedquotes.info())
         for isymbol in new_symbols:
-            updatedquotes[isymbol] = quotes_NewSymbols[isymbol]
-        print("\n\n\n...merged updatedquotes = ", updatedquotes.info())
+            if isymbol not in quotes_NewSymbols.columns:
+                continue
+            hist_series = quotes_NewSymbols[isymbol].reindex(
+                updatedquotes.index
+            )
+            if isymbol in updatedquotes.columns:
+                updatedquotes[isymbol] = updatedquotes[isymbol].combine_first(
+                    hist_series
+                )
+            else:
+                updatedquotes[isymbol] = hist_series
 
 
     CASHadjClose = np.ones( (len(updatedquotes.index)), float ) * 100000.
@@ -1221,8 +1387,14 @@ def _update_hdf_yf_locked(
         hdf5_path=hdf5filename,
         target_key=listname,
         target_df=updatedquotes,
+        exit_grace_df=updated_exit_grace,
         expected_stat=expected_stat,
     )
+    committed_pending_syms = {sym for sym, _ in pending_events}
+    if committed_pending_syms:
+        clear_pending_removals(
+            symbols_folder, committed_pending_syms, hdf5_path=hdf5filename
+        )
     print(" ... UpdateHDF_yf completed...")
 
     return None

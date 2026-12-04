@@ -82,12 +82,16 @@ def _write_initial_hdf(hdf_path: Path, df: pd.DataFrame) -> None:
 
 
 def test_lock_same_thread_reentrant_and_releases_cleanly(tmp_path: Path) -> None:
-    """Same thread may reenter acquire_hdf_lock and release cleanly."""
-    hdf_path = tmp_path / "SP500_Symbols_.hdf5"
+    """Same thread may reenter acquire_hdf_lock (including mixed case on macOS)."""
+    hdf_path = tmp_path / "Naz100_Symbols_.hdf5"
+    hdf_path_lower = tmp_path / "Naz100_symbols_.hdf5"
     with acquire_hdf_lock(str(hdf_path)) as lock_outer:
         with acquire_hdf_lock(str(hdf_path)) as lock_inner:
             assert lock_outer == lock_inner
             assert Path(lock_outer).exists()
+        # Case-variant path on macOS APFS must reenter rather than self-collide.
+        with acquire_hdf_lock(str(hdf_path_lower)):
+            pass
     # After full exit, another acquisition succeeds cleanly.
     with acquire_hdf_lock(str(hdf_path)) as lock_again:
         assert lock_again == lock_outer
