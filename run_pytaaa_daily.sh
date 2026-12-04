@@ -1,3 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
 
 # update hdf5 files with lastest quotes from web
 cd /Users/donaldpg/PyProjects/worktree2/PyTAAA

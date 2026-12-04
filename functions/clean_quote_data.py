@@ -400,111 +400,99 @@ def get_stored_quotes(
     return adjClose, Close, symbols, datearray
 
 
-def get_quote_corrections(symbols_text: str, start_date: str = '1900-01-01') -> Tuple[list, Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    print("\n\nBegin download of adjusted Close value")
-    adj_data = yf.download(  # or pdr.get_data_yahoo(...
-        # tickers list or string as well
-        tickers = symbols_text,
+def _normalize_yf_field_2d(
+    data: pd.DataFrame, field: str, requested_tickers: list[str]
+) -> pd.DataFrame:
+    """Extract a single OHLCV/Adj Close field as an aligned 2D DataFrame."""
+    if isinstance(data.columns, pd.MultiIndex):
+        lvl0 = set(data.columns.get_level_values(0))
+        if field not in lvl0:
+            raise RuntimeError(
+                f"yfinance download missing required field '{field}'."
+            )
+        raw = data[field]
+    else:
+        if field not in data.columns:
+            raise RuntimeError(
+                f"yfinance download missing required field '{field}'."
+            )
+        raw = data[field]
 
-        # use "period" instead of start/end
-        # valid periods: 1d,5d,1mo,3mo,6mo,1y,2y,5y,10y,ytd,max
-        # (optional, default is '1mo')
+    yf_to_req = {t.replace(".", "-"): t for t in requested_tickers}
+    if isinstance(raw, pd.Series):
+        col_name = (
+            requested_tickers[0]
+            if len(requested_tickers) == 1
+            else str(raw.name)
+        )
+        df_2d = raw.to_frame(name=yf_to_req.get(col_name, col_name))
+    else:
+        df_2d = raw.copy()
+        df_2d.columns = [yf_to_req.get(str(c), str(c)) for c in df_2d.columns]
 
-        # use start date
-        start = start_date,
+    return df_2d.reindex(columns=list(requested_tickers))
 
-        # fetch data by interval (including intraday if period < 60 days)
-        # valid intervals: 1m,2m,5m,15m,30m,60m,90m,1h,1d,5d,1wk,1mo,3mo
-        # (optional, default is '1d')
-        interval = "1d",
 
-        # group by ticker (to access via data['SPY'])
-        # (optional, default is 'column')
-        group_by = 'column',
-
-        # adjust all OHLC automatically
-        # (optional, default is False)
-        auto_adjust = True,
-
-        # download pre/post regular market hours data
-        # (optional, default is False)
-        prepost = False,
-
-        # use threads for mass downloading? (True/False/Integer)
-        # (optional, default is True)
-        threads = True,
+def get_quote_corrections(
+    symbols_text: str, start_date: Any = "1900-01-01"
+) -> Tuple[list, Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Download Adj Close, Close, and Volume in a single yfinance request."""
+    requested_tickers = [t.strip() for t in symbols_text.split() if t.strip()]
+    if not requested_tickers:
+        raise ValueError("symbols_text must contain at least one ticker.")
+    yf_tickers = [t.replace(".", "-") for t in requested_tickers]
+    download_arg: Any = (
+        yf_tickers[0] if len(yf_tickers) == 1 else " ".join(yf_tickers)
     )
-    print("Begin download of Close value")
-    data = yf.download(  # or pdr.get_data_yahoo(...
-        # tickers list or string as well
-        tickers = symbols_text,
 
-        # use "period" instead of start/end
-        # valid periods: 1d,5d,1mo,3mo,6mo,1y,2y,5y,10y,ytd,max
-        # (optional, default is '1mo')
-        # use start date
-        start = start_date,
-
-        # fetch data by interval (including intraday if period < 60 days)
-        # valid intervals: 1m,2m,5m,15m,30m,60m,90m,1h,1d,5d,1wk,1mo,3mo
-        # (optional, default is '1d')
-        interval = "1d",
-
-        # group by ticker (to access via data['SPY'])
-        # (optional, default is 'column')
-        group_by = 'column',
-
-        # adjust all OHLC automatically
-        # (optional, default is False)
-        auto_adjust = False,
-
-        # download pre/post regular market hours data
-        # (optional, default is False)
-        prepost = False,
-
-        # use threads for mass downloading? (True/False/Integer)
-        # (optional, default is True)
-        threads = True,
+    print("\n\nBegin single-request download of Adj Close and Close values")
+    data = yf.download(
+        tickers=download_arg,
+        start=start_date,
+        interval="1d",
+        group_by="column",
+        auto_adjust=False,
+        prepost=False,
+        threads=True,
     )
-    print(" ... days in data: "+str(len(data['Close'].index)))
-    print(" ... days in adj_data: "+str(len(adj_data['Close'].index)))
+    if data is None or data.empty:
+        raise RuntimeError(
+            "get_quote_corrections: yfinance download returned empty data."
+        )
 
-    # drop dates that are only in one of the dataframes
-    if len(data['Close'].index) > len(adj_data['Close'].index):
-        extra_data_dates = [x for x in data['Close'].index \
-                            if x not in adj_data['Close'].index]
-        data_dates = data['Close'].index
-        drop_dates_indices = []
-        for i in range(len(extra_data_dates)):
-            indx_to_drop = [ii for ii in range(len(data_dates)) if \
-                            extra_data_dates[i] == data_dates[ii]][0]
-            drop_dates_indices.append(indx_to_drop)
-        for i in drop_dates_indices[::-1]:
-            data.drop(labels=data_dates[i], axis=0, inplace=True)
-    if len(data['Close'].index) < len(adj_data['Close'].index):
-        extra_adj_data_dates = [x for x in adj_data['Close'].index \
-                                if x not in data['Close'].index]
-        adj_data_dates = adj_data['Close'].index
-        drop_adj_dates_indices = []
-        for i in range(len(extra_adj_data_dates)):
-            indx_to_drop = [ii for ii in range(len(adj_data_dates)) if \
-                            extra_adj_data_dates[i] == adj_data_dates[ii]][0]
-            drop_adj_dates_indices.append(indx_to_drop)
-        for i in drop_adj_dates_indices[::-1]:
-            adj_data.drop(labels=adj_data_dates[i], axis=0, inplace=True)
+    adj_df = _normalize_yf_field_2d(data, "Adj Close", requested_tickers)
+    close_df = _normalize_yf_field_2d(data, "Close", requested_tickers)
+    vol_df = _normalize_yf_field_2d(data, "Volume", requested_tickers)
+    print(" ... days in data: " + str(len(close_df.index)))
 
-    adj_close_factor = (adj_data['Close'] / data['Close']).to_numpy().swapaxes(0,1)
-    adj_volume_factor = (adj_data['Volume'] / data['Volume']).to_numpy().swapaxes(0,1)
-    quotes = adj_data['Close'].to_numpy().swapaxes(0,1)
-    volume = adj_data['Volume'].to_numpy().swapaxes(0,1)
-    symbols = data['Close'].columns
-    dates = data['Close'].index
-    dates_str = [str(val).split(" ")[0] for val in dates]
-    dates_datetime = []
-    for idate in dates_str:
-        dates_datetime.append(datetime.date(*[int(val) for val in idate.split('-')]))
-    return dates_datetime, symbols, quotes, volume,\
-           adj_close_factor, adj_volume_factor
+    adj_arr = adj_df.to_numpy(dtype=float).swapaxes(0, 1)
+    close_arr = close_df.to_numpy(dtype=float).swapaxes(0, 1)
+    vol_arr = vol_df.to_numpy(dtype=float).swapaxes(0, 1)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        adj_close_factor = np.where(
+            np.isfinite(close_arr) & (close_arr > 0.0),
+            adj_arr / close_arr,
+            np.nan,
+        )
+    adj_volume_factor = np.where(
+        np.isfinite(vol_arr) & (vol_arr > 0.0), 1.0, np.nan
+    )
+
+    symbols = close_df.columns
+    dates_str = [str(val).split(" ")[0] for val in close_df.index]
+    dates_datetime = [
+        datetime.date(*[int(val) for val in idate.split("-")])
+        for idate in dates_str
+    ]
+    return (
+        dates_datetime,
+        symbols,
+        adj_arr,
+        vol_arr,
+        adj_close_factor,
+        adj_volume_factor,
+    )
 
 
 def _apply_fix_quotes_protections(
@@ -513,22 +501,28 @@ def _apply_fix_quotes_protections(
     fresh_symbol_set: set[str],
     raw_fresh_by_symbol: dict[str, pd.Series],
     existing_registry: pd.DataFrame,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Apply non-constituent & basis-consistent constituent protections.
+    exit_grace_df: Optional[pd.DataFrame] = None,
+    current_index_set: Optional[set[str]] = None,
+    return_grace: bool = False,
+) -> Any:
+    """Apply non-constituent, exit-grace & basis-consistent constituent rules.
 
-    - Non-constituents are restored verbatim from ``notupdated_data``
-      (reindexed to ``df_updated.index`` with fresh dates as NaN).
+    - Non-constituents NOT in active exit grace are restored verbatim from
+      ``notupdated_data`` (reindexed to ``df_updated.index`` with fresh dates
+      as NaN).
+    - Active exit-grace symbols:
+      - If raw Yahoo download is missing/all-NaN (delisted/404), restore
+        stored history verbatim from ``notupdated_data`` (fresh dates NaN).
+      - Otherwise keep dates <= ``exit_date`` (first trading day >=
+        ``exit_month_prefix``), set dates strictly > ``exit_date`` to NaN,
+        and mark ``status="retired"`` in ``updated_grace``.
     - Current constituents with protected windows (union of
       ``existing_registry`` and ``VERIFIED_HALT_WINDOWS``) are validated
-      against raw downloaded prices (before ``cleanspikes``/``interpolate``):
-      - If raw prices cover the window cleanly, commit raw values directly
-        and retain the registry entry (updating ``repaired_at``).
-      - If raw prices have a gap/flat-run inside the window, re-stitch from
-        ``notupdated_data`` onto raw fresh basis with dual left+right seam
-        validation, or raise RuntimeError (fail closed).
+      against raw downloaded prices (before ``cleanspikes``/``interpolate``).
     """
     from functions.hdf_lock import (
         REPAIRED_WINDOWS_COLUMNS,
+        empty_exit_grace_df,
         merge_repaired_windows,
     )
     from functions.hdf_quote_repair import (
@@ -544,13 +538,63 @@ def _apply_fix_quotes_protections(
     orig_df.index = [str(d).split(" ")[0] for d in orig_df.index]
     result_df.index = [str(d).split(" ")[0] for d in result_df.index]
 
-    # 1. Preserve every non-constituent column verbatim from notupdated_data.
+    constituent_set = (
+        set(current_index_set)
+        if current_index_set is not None
+        else set(fresh_symbol_set)
+    )
+    updated_grace = (
+        exit_grace_df.copy()
+        if exit_grace_df is not None
+        else empty_exit_grace_df()
+    )
+    active_grace_prefix: dict[str, str] = {}
+    if not updated_grace.empty:
+        for _, row in updated_grace.iterrows():
+            if str(row["status"]) == "active":
+                active_grace_prefix[str(row["symbol"])] = str(
+                    row["exit_month_prefix"]
+                )
+    active_grace_set = set(active_grace_prefix.keys())
+
+    # 1. Preserve non-constituent columns NOT in active grace verbatim.
     for col in orig_df.columns:
         col_str = str(col)
-        if col_str not in fresh_symbol_set and col_str != "CASH":
+        if (
+            col_str not in constituent_set
+            and col_str not in active_grace_set
+            and col_str != "CASH"
+        ):
             orig_col = orig_df[col]
             if np.isfinite(orig_col.to_numpy(dtype=float)).any():
                 result_df[col_str] = orig_col.reindex(result_df.index)
+
+    # 1b. Handle active exit-grace symbols (404 isolation + exit retirement).
+    retired_grace_syms: set[str] = set()
+    all_dates_list = [str(d) for d in result_df.index]
+    for g_sym, exit_prefix in active_grace_prefix.items():
+        raw_s = raw_fresh_by_symbol.get(g_sym)
+        raw_has_data = False
+        if raw_s is not None and not raw_s.empty:
+            raw_vals = raw_s.to_numpy(dtype=float)
+            raw_has_data = bool(
+                np.any(np.isfinite(raw_vals) & (raw_vals > 0.0))
+            )
+        if not raw_has_data:
+            # Delisted/404 grace symbol: preserve stored history verbatim.
+            if g_sym in orig_df.columns:
+                result_df[g_sym] = orig_df[g_sym].reindex(result_df.index)
+        exit_candidates = [d for d in all_dates_list if d >= exit_prefix]
+        if exit_candidates and g_sym in result_df.columns:
+            exit_date = min(exit_candidates)
+            post_exit_mask = result_df.index > exit_date
+            if np.any(post_exit_mask):
+                result_df.loc[post_exit_mask, g_sym] = np.nan
+            retired_grace_syms.add(g_sym)
+
+    if retired_grace_syms and not updated_grace.empty:
+        ret_mask = updated_grace["symbol"].isin(retired_grace_syms)
+        updated_grace.loc[ret_mask, "status"] = "retired"
 
     # 2. Build union of registered repaired windows and verified halt windows.
     protected_windows: dict[str, list[tuple[str, str, bool]]] = {}
@@ -665,13 +709,24 @@ def _apply_fix_quotes_protections(
     else:
         updated_registry = existing_registry
 
+    if return_grace:
+        return result_df, updated_registry, updated_grace
     return result_df, updated_registry
 
 
-def fix_quotes(json_fn: str, _data_path: str, stockList: str = 'Naz100') -> None:
+def fix_quotes(
+    json_fn: str,
+    _data_path: str,
+    stockList: str = 'Naz100',
+    removed_tickers: Optional[list[str]] = None,
+    added_tickers: Optional[list[str]] = None,
+) -> None:
     from functions.hdf_lock import (
         acquire_hdf_lock,
         atomic_write_hdf,
+        clear_pending_removals,
+        read_exit_grace,
+        read_pending_removals,
         read_repaired_windows,
     )
 
@@ -697,6 +752,8 @@ def fix_quotes(json_fn: str, _data_path: str, stockList: str = 'Naz100') -> None
             _st = os.stat(hdf5filename)
             initial_stat = (_st.st_mtime_ns, _st.st_size)
         existing_registry = read_repaired_windows(hdf5filename)
+        existing_exit_grace = read_exit_grace(hdf5filename)
+        pending_events = read_pending_removals(symbols_directory)
         _fix_quotes_locked(
             json_fn=json_fn,
             _data_path=_data_path,
@@ -706,7 +763,16 @@ def fix_quotes(json_fn: str, _data_path: str, stockList: str = 'Naz100') -> None
             initial_stat=initial_stat,
             existing_registry=existing_registry,
             atomic_write_fn=atomic_write_hdf,
+            existing_exit_grace=existing_exit_grace,
+            pending_removals=pending_events,
+            removed_tickers=removed_tickers,
+            added_tickers=added_tickers,
         )
+        committed_pending = {sym for sym, _ in pending_events}
+        if committed_pending:
+            clear_pending_removals(
+                symbols_directory, committed_pending, hdf5_path=hdf5filename
+            )
 
 
 def _fix_quotes_locked(
@@ -718,6 +784,10 @@ def _fix_quotes_locked(
     initial_stat: Optional[Tuple[int, int]],
     existing_registry: pd.DataFrame,
     atomic_write_fn: Any,
+    existing_exit_grace: Optional[pd.DataFrame] = None,
+    pending_removals: Optional[list[tuple[str, str]]] = None,
+    removed_tickers: Optional[list[str]] = None,
+    added_tickers: Optional[list[str]] = None,
 ) -> None:
     # --------------------------------------------------
     # Import list of symbols to process.
@@ -747,99 +817,51 @@ def _fix_quotes_locked(
 
     with open(filename, 'r') as f:
         lines = f.read()
-    symbols_text = lines.replace('\n',' ').replace(".","-")
+    current_constituent_list = [
+        line.strip() for line in lines.splitlines() if line.strip()
+    ]
+    current_index_set = set(current_constituent_list)
 
-    # Use a finite history window so Yahoo does not reject renamed or newly
-    # listed symbols when `period="max"` is unavailable for a ticker.
-    download_end = datetime.date.today() + datetime.timedelta(days=1)
-    download_start = download_end - datetime.timedelta(days=366)
+    # Merge pending + explicit removals into exit_grace for full-mode parity.
+    from functions.GetParams import get_json_params
+    from functions.hdf_lock import empty_exit_grace_df, merge_exit_grace
 
-    data = yf.download(  # or pdr.get_data_yahoo(...
-            # tickers list or string as well
-            tickers = symbols_text,
-
-            # use "period" instead of start/end
-            # valid periods: 1d,5d,1mo,3mo,6mo,1y,2y,5y,10y,ytd,max
-            # (optional, default is '1mo')
-            start = download_start,
-            end = download_end,
-
-            # fetch data by interval (including intraday if period < 60 days)
-            # valid intervals: 1m,2m,5m,15m,30m,60m,90m,1h,1d,5d,1wk,1mo,3mo
-            # (optional, default is '1d')
-            interval = "1d",
-
-            # group by ticker (to access via data['SPY'])
-            # (optional, default is 'column')
-            group_by = 'column',
-
-            # adjust all OHLC automatically
-            # (optional, default is False)
-            auto_adjust = True,
-
-            # download pre/post regular market hours data
-            # (optional, default is False)
-            prepost = False,
-
-            # use threads for mass downloading? (True/False/Integer)
-            # (optional, default is True)
-            threads = True,
-        )
-
-    quotes = data['Close'].to_numpy()
-    volume = data['Volume'].to_numpy()
-
-    symbols = data['Close'].columns
-    dates = data['Close'].index
-    print(" ... first date = "+str(dates[0]))
-
-    plt.figure(1, figsize=(12,9), dpi=150)
-    plt.clf()
-    plt.grid()
-    plt.yscale('log')
-    for isymbol in range(quotes.shape[1]):
+    _months_to_hold = 1
+    if json_fn:
         try:
-            first_val = quotes[:,isymbol][~np.isnan(quotes[:,isymbol])][0]
-            plt.plot(dates, quotes[:,isymbol] / first_val)
+            _params_cfg = get_json_params(json_fn) or {}
+            _months_to_hold = int(_params_cfg.get("monthsToHold", 1))
         except Exception:
-            pass
-
-    num_days = 50
-    gainloss_stddevs = quotes * 0.
-    for isymbol in range(quotes.shape[1]):
-        if isymbol%20 == 0:
-            print(' ... starting '+str(isymbol)+' of '+str(quotes.shape[1]))
-        for idate in range(quotes.shape[0]):
-            if idate > num_days:
-                gainloss_std = (quotes[idate-num_days:idate, isymbol] / \
-                          quotes[idate-num_days-1:idate-1, isymbol]-1).std()
-                gainloss = (quotes[idate, isymbol] / quotes[idate-1, isymbol]-1)
-                if gainloss_std != 0.:
-                    gainloss_stddevs[idate, isymbol] = gainloss / gainloss_std
-                else:
-                    gainloss_stddevs[idate, isymbol] = np.nan
-
-    # plot value for equal amount invested in each stock
-    gainloss = quotes * 0.
-    gainloss[1:,:] = quotes[1:,:] / quotes[:-1,:]
-    gainloss[np.isnan(gainloss)] = 1.
-    avg_gainloss = gainloss.mean(axis=-1)
-    avg_gainloss[0] = 10000.
-    value = avg_gainloss.cumprod()
-    plt.figure(2, figsize=(12,9), dpi=150)
-    plt.clf()
-    plt.grid()
-    plt.yscale('log')
-    plt.plot(dates, value)
-
-
-
-    plt.figure(3, figsize=(12,9), dpi=150)
-    plt.clf()
-    plt.grid()
-    for isymbol in range(quotes.shape[1]):
-        plt.plot(dates, gainloss_stddevs[:,isymbol])
-
+            _months_to_hold = 1
+    _today_iso = datetime.date.today().isoformat()
+    _grace_events = list(pending_removals or []) + [
+        (str(t), _today_iso) for t in (removed_tickers or [])
+    ]
+    merged_exit_grace = merge_exit_grace(
+        existing=(
+            existing_exit_grace
+            if existing_exit_grace is not None
+            else empty_exit_grace_df()
+        ),
+        removed_events=_grace_events,
+        current_index_set=current_index_set,
+        months_to_hold=_months_to_hold,
+    )
+    active_grace_list = (
+        sorted(
+            {
+                str(r["symbol"])
+                for _, r in merged_exit_grace.iterrows()
+                if str(r["status"]) == "active"
+            }
+        )
+        if not merged_exit_grace.empty
+        else []
+    )
+    download_symbols_all = current_constituent_list + [
+        s for s in active_grace_list if s not in current_index_set
+    ]
+symbols_text = " ".join(download_symbols_all).strip()
 
     ### ----------------------------------------------------
     ### get quotes from hdf
@@ -858,23 +880,21 @@ def _fix_quotes_locked(
     ### get quote correction factors
     ### ----------------------------------------------------
     print("\n\n ... get corrections to quotes")
-    if symbols_text[-1] == ' ':
-        symbols_text = symbols_text[:-1]
+    symbols_text = symbols_text.strip()
     first_date = __dates[0]
     print("   . first_date = " + str(first_date))
-    if type(first_date) == str:
-        _fdate = first_date.split("-")
-        print("   . _fdate = " + str(_fdate))
-        first_date = datetime.date(_fdate)
-    elif type(first_date) == datetime.date:
-        _fdate = first_date
+    if isinstance(first_date, str):
+        _fdate = first_date.split(" ")[0].split("-")
+        first_date = datetime.date(*[int(v) for v in _fdate])
+    elif isinstance(first_date, datetime.datetime):
+        first_date = first_date.date()
     fresh_dates, fresh_symbols,\
            fresh_quotes,\
            fresh_volume,\
            adj_close_factor,\
            adj_volume_factor = get_quote_corrections(
                symbols_text,
-               start_date=first_date - datetime.timedelta(days=366)
+               start_date=first_date - datetime.timedelta(days=10)
            )
     print(" ... first fresh_dates = "+str(fresh_dates[0]))
 
@@ -983,13 +1003,7 @@ def _fix_quotes_locked(
         fresh_data_dict["_fresh_"+fresh_symbols[i]] = fresh_quotes[i,:]
     for i,_s in enumerate(fresh_symbols):
         df_labels.append(_s)
-        fresh_data_dict["_fresh_vol_"+fresh_symbols[i]] = fresh_volume[i,:]
-    for i,_s in enumerate(fresh_symbols):
-        df_labels.append(_s)
         fresh_data_dict["_fresh_close_factor_"+fresh_symbols[i]] = adj_close_factor[i,:]
-    for i,_s in enumerate(fresh_symbols):
-        df_labels.append(_s)
-        fresh_data_dict["_fresh_vol_factor_"+fresh_symbols[i]] = adj_volume_factor[i,:]
     df_fresh = pd.DataFrame(fresh_data_dict)
 
     # merge
@@ -1136,10 +1150,6 @@ def _fix_quotes_locked(
                 if date == datearray_as_list[datearray_as_list.index(date)]:
                     idate_stored = datearray_as_list.index(date)
             except Exception:
-                if symbol == 'FOX' and datetime.date(2018,1,1) < date < datetime.date(2020,1,1):
-                    print(str(date)+" case 0 "+ str((quotes[iicompany,idate_stored], adjClose[icompany,idate])))
-                if symbol == 'AAPL' and datetime.date(2018,1,1) < date < datetime.date(2020,1,1):
-                    print(str(date)+" case 0 "+ str((quotes[iicompany,idate_stored], adjClose[icompany,idate])))
                 continue
 
             # case 1: neither fresh quote nor adjClose are NaN --> keep fresh
@@ -1209,22 +1219,6 @@ def _fix_quotes_locked(
                     print(symbol+", "+str(date)+" case 4 "+ str((fresh_close[::-1][idate], stored_close[::-1][idate])))
                 if debug:
                     print(" . 4 keep stored: " + str((_datearray[::-1][idate], fresh_close[::-1][idate],
-                                                 stored_close[::-1][idate],updated_adjClose[icompany,:][::-1][idate],
-                                                 np.round(np.array((fresh_close_factor[::-1][idate],factor_today,adj_factor_previous)),3) )))
-
-            # case -1: fresh quote is not NaN but stored is first value --> keep NaN
-            #          indicates that symbol was not yet in Nasdaq index
-            elif not np.isnan(quotes[iicompany,idate_stored]) and adjClose[icompany,idate]==adjClose[icompany,0]:
-                # case -1: fresh quote is not NaN but stored is first value --> keep NaN
-                #         indicates that symbol was not yet in Nasdaq index
-                updated_adjClose[icompany,idate_stored] = np.nan
-                updated_Close[icompany,idate_stored] = np.nan
-                if symbol == 'FOX' and datetime.date(2018,1,1) < date < datetime.date(2020,1,1):
-                    print(symbol+", "+str(date)+" case -1 "+ str((fresh_close[::-1][idate], stored_close[::-1][idate],factor_today)))
-                if 2018 <= date.year <= 2019 and symbol=='AAPL':
-                    print(symbol+", "+str(date)+" case -1 "+ str((fresh_close[::-1][idate], stored_close[::-1][idate])))
-                if debug:
-                    print(" . -1 keep NaN: " + str((_datearray[::-1][idate], fresh_close[::-1][idate],
                                                  stored_close[::-1][idate],updated_adjClose[icompany,:][::-1][idate],
                                                  np.round(np.array((fresh_close_factor[::-1][idate],factor_today,adj_factor_previous)),3) )))
 
@@ -1398,14 +1392,19 @@ def _fix_quotes_locked(
     __symbols = [str(x) for x in quotes_UpdatedSymbols.columns]
     df_updated = pd.DataFrame(x, index=__datearray, columns=__symbols)
 
-    # Apply non-constituent & basis-consistent constituent protections
-    # using raw (pre-cleaning) fresh downloads before single atomic commit.
-    df_updated, updated_registry = _apply_fix_quotes_protections(
-        df_updated=df_updated,
-        notupdated_data=notupdated_data,
-        fresh_symbol_set=fresh_symbol_set,
-        raw_fresh_by_symbol=raw_fresh_by_symbol,
-        existing_registry=existing_registry,
+    # Apply non-constituent, exit-grace & basis-consistent constituent
+    # protections using raw (pre-cleaning) fresh downloads before commit.
+    df_updated, updated_registry, updated_exit_grace = (
+        _apply_fix_quotes_protections(
+            df_updated=df_updated,
+            notupdated_data=notupdated_data,
+            fresh_symbol_set=fresh_symbol_set,
+            raw_fresh_by_symbol=raw_fresh_by_symbol,
+            existing_registry=existing_registry,
+            exit_grace_df=merged_exit_grace,
+            current_index_set=current_index_set,
+            return_grace=True,
+        )
     )
 
     print("\n\nready to write update dataframe to hdf: ")
@@ -1415,12 +1414,13 @@ def _fix_quotes_locked(
     print("   . type(notupdated_data.index[0]) = "+str(type(notupdated_data.index[0])))
     assert type(df_updated.index[0]) == type(notupdated_data.index[0])
 
-    # Single atomic commit of target quotes + repaired-windows registry.
+    # Single atomic commit of target quotes + repaired-windows + exit_grace.
     atomic_write_fn(
         hdf5_path=hdf5filename,
         target_key=listname,
         target_df=df_updated,
         repaired_windows_df=updated_registry,
+        exit_grace_df=updated_exit_grace,
         expected_stat=initial_stat,
     )
     return

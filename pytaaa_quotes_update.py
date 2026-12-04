@@ -3,21 +3,24 @@ import sys
 import click
 
 from functions.GetParams import get_symbols_file, get_json_params
+from functions.UpdateSymbols_inHDF5 import UpdateHDF_yf
 from functions.clean_quote_data import fix_quotes
 from functions.hdf_quote_repair import repair_hdf_quotes, resolve_hdf_target
 from functions.readSymbols import get_symbols_changes
 
 
-def start_quote_update(json_fn):
-    # Placeholder function. Replace this with your actual function implementation.
-
+def start_quote_update(json_fn, mode="incremental"):
     # get data file path
     _data_store = get_symbols_file(json_fn)
     _data_path = os.path.abspath(os.path.join(_data_store, "..", ".."))
+    symbols_dir, symbols_fn = os.path.split(_data_store)
     params = get_json_params(json_fn)
     stock_list = params["stockList"]
 
-    print(f'Running quote_update with {_data_path}\nStock list: {stock_list}')
+    print(
+        f"Running quote_update ({mode}) with {_data_path}\n"
+        f"Stock list: {stock_list}"
+    )
 
     # Refresh only the universe explicitly referenced by this JSON.
     symbols_file_lower = _data_store.lower()
@@ -25,6 +28,8 @@ def start_quote_update(json_fn):
         "Naz100": "naz100",
         "SP500": "sp500",
     }.get(stock_list)
+    removed_tickers = []
+    added_tickers = []
     if expected_token and expected_token in symbols_file_lower:
         _, removed_tickers, added_tickers = get_symbols_changes(json_fn)
         print(
@@ -38,11 +43,23 @@ def start_quote_update(json_fn):
             f"stock_list={stock_list}, symbols_file={_data_store}"
         )
 
-    ### --------------------------------------
-    ### clean quotes stored locally
-    ### --------------------------------------
-
-    fix_quotes(json_fn, _data_path, stockList=stock_list)
+    if str(mode).lower() == "full":
+        fix_quotes(
+            json_fn,
+            _data_path,
+            stockList=stock_list,
+            removed_tickers=removed_tickers,
+            added_tickers=added_tickers,
+        )
+    else:
+        UpdateHDF_yf(
+            symbols_dir,
+            symbols_fn,
+            json_fn,
+            commit=True,
+            removed_tickers=removed_tickers,
+            added_tickers=added_tickers,
+        )
 
     return
 
@@ -92,6 +109,13 @@ def start_quote_update(json_fn):
     help="Directory for repair audit CSV/JSON artifacts.",
 )
 @click.option(
+    "--mode",
+    type=click.Choice(["incremental", "full"], case_sensitive=False),
+    default="incremental",
+    show_default=True,
+    help="Quote update mode: fast incremental daily update or full reconciliation.",
+)
+@click.option(
     "--force-overwrite",
     is_flag=True,
     default=False,
@@ -105,6 +129,7 @@ def main(
     override_csv,
     symbols,
     audit_dir,
+    mode,
     force_overwrite,
 ):
     if not json_fn:
@@ -150,7 +175,7 @@ def main(
             sys.exit(result.exit_code)
         return
 
-    start_quote_update(json_fn)
+    start_quote_update(json_fn, mode=mode)
 
 
 if __name__ == '__main__':

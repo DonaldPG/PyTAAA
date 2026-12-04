@@ -884,6 +884,51 @@ def _write_audit_artifacts(
     return audit_csv, audit_json, unresolved_csv
 
 
+def _incident_bucket_id(gap_start_date: str, bucket_years: int = 1) -> int:
+    """Return deterministic year-bucket ID for ``gap_start_date``."""
+    return int(gap_start_date[:4]) // max(1, int(bucket_years))
+
+
+def _fetch_incidents_by_year_bucket(
+    incidents: list[QuoteIncident],
+    gap_starts: dict[tuple[str, str], str],
+    overrides: dict[str, tuple[pd.Series, str]],
+    fetch_fn: Callable[[list[str], str, str], dict[str, pd.Series]],
+    bucket_years: int = 1,
+) -> dict[tuple[int, str], pd.Series]:
+    """Download Yahoo adjusted closes isolated per calendar-year bucket.
+
+    Returns a dict keyed by ``(bucket_id, yf_key)`` without concatenating
+    across buckets so differing adjustment bases never mix inside an incident.
+    """
+    buckets: dict[int, list[tuple[str, str, str]]] = {}
+    for inc in incidents:
+        key = (inc.symbol, inc.decision_date)
+        if key not in gap_starts or inc.symbol in overrides:
+            continue
+        g_start = gap_starts[key]
+        b_id = _incident_bucket_id(g_start, bucket_years=bucket_years)
+        yf_sym = VERIFIED_RENAMES.get(inc.symbol, inc.symbol)
+        buckets.setdefault(b_id, []).append((yf_sym, g_start, inc.exit_date))
+
+    by_bucket: dict[tuple[int, str], pd.Series] = {}
+    for b_id in sorted(buckets.keys()):
+        entries = buckets[b_id]
+        bucket_tickers = sorted({t for t, _, _ in entries})
+        min_gap = min(g for _, g, _ in entries)
+        max_exit = max(e for _, _, e in entries)
+        start_dt = (
+            datetime.date.fromisoformat(min_gap) - datetime.timedelta(days=90)
+        ).isoformat()
+        end_dt = (
+            datetime.date.fromisoformat(max_exit) + datetime.timedelta(days=15)
+        ).isoformat()
+        fetched = fetch_fn(bucket_tickers, start_dt, end_dt)
+        for yf_k, series in fetched.items():
+            by_bucket[(b_id, yf_k)] = series
+    return by_bucket
+
+
 def repair_hdf_quotes(
     hdf5_path: str,
     target_key: str,
@@ -897,6 +942,7 @@ def repair_hdf_quotes(
     fetcher: Optional[
         Callable[[list[str], str, str], dict[str, pd.Series]]
     ] = None,
+    bucket_years: int = 1,
 ) -> RepairRunResult:
     """Execute fail-closed HDF5 quote repair (Tier 1 Yahoo + Tier 2 override).
 
@@ -942,12 +988,8 @@ def repair_hdf_quotes(
                 hdf_df, symbols_filter=symbols_filter
             )
 
-        # Precompute gap_start_date and Yahoo tickers to fetch.
+        # Precompute gap_start_date and fetch Yahoo prices per year bucket.
         gap_starts: dict[tuple[str, str], str] = {}
-        yf_tickers_needed: list[str] = []
-        min_gap_date: Optional[str] = None
-        max_exit_date: Optional[str] = None
-
         for inc in incidents:
             if inc.symbol not in hdf_df.columns:
                 continue
@@ -957,25 +999,14 @@ def repair_hdf_quotes(
                 continue
             g_start = walk_back_gap_start(hdf_df[inc.symbol], inc.first_bad_date)
             gap_starts[(inc.symbol, inc.decision_date)] = g_start
-            if inc.symbol not in overrides:
-                yf_sym = VERIFIED_RENAMES.get(inc.symbol, inc.symbol)
-                yf_tickers_needed.append(yf_sym)
-                if min_gap_date is None or g_start < min_gap_date:
-                    min_gap_date = g_start
-                if max_exit_date is None or inc.exit_date > max_exit_date:
-                    max_exit_date = inc.exit_date
 
-        yf_series_map: dict[str, pd.Series] = {}
-        if yf_tickers_needed and min_gap_date and max_exit_date:
-            start_dt = (
-                datetime.date.fromisoformat(min_gap_date)
-                - datetime.timedelta(days=90)
-            ).isoformat()
-            end_dt = (
-                datetime.date.fromisoformat(max_exit_date)
-                + datetime.timedelta(days=15)
-            ).isoformat()
-            yf_series_map = fetch_fn(yf_tickers_needed, start_dt, end_dt)
+        yf_series_by_bucket = _fetch_incidents_by_year_bucket(
+            incidents=incidents,
+            gap_starts=gap_starts,
+            overrides=overrides,
+            fetch_fn=fetch_fn,
+            bucket_years=bucket_years,
+        )
 
         audit_records: list[IncidentAuditRecord] = []
         new_registry_rows: list[dict[str, str]] = []
@@ -1052,7 +1083,10 @@ def repair_hdf_quotes(
             else:
                 mapped = VERIFIED_RENAMES.get(inc.symbol, inc.symbol)
                 yf_key = mapped.replace(".", "-")
-                source_series = yf_series_map.get(yf_key, pd.Series(dtype=float))
+                b_id = _incident_bucket_id(g_start, bucket_years=bucket_years)
+                source_series = yf_series_by_bucket.get(
+                    (b_id, yf_key), pd.Series(dtype=float)
+                )
                 tier = (
                     "tier1_rename"
                     if inc.symbol in VERIFIED_RENAMES

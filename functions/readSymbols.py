@@ -254,7 +254,9 @@ def read_company_names_local(json_fn: str, verbose: bool = False) -> Tuple[list,
     return symbols, company_names
 
 
-def read_symbols_list_web(json_fn: str, verbose: bool = True) -> Tuple[list, list]:
+def read_symbols_list_web(
+    json_fn: str, verbose: bool = True, write_files: bool = True
+) -> Tuple[list, list]:
 
     import os
     # determine if SP500 or Naz100
@@ -727,14 +729,19 @@ def read_symbols_list_web(json_fn: str, verbose: bool = True) -> Tuple[list, lis
                 print("... WARNING: No symbols retrieved, using local list")
                 symbolList = old_symbolList
 
-        companyName_file = os.path.join( symbol_directory, "SP500_companyNames.txt" )
-        with open( companyName_file, "w" ) as f:
-            for i in range( len(symbolList) ) :
-                if i < len(companyNamesList):
-                    f.write( symbolList[i] + ";" + companyNamesList[i] + "\n" )
-                else:
-                    f.write( symbolList[i] + ";\n" )
-        print("... wrote SP500_companyNames.txt")
+        if write_files:
+            companyName_file = os.path.join(
+                symbol_directory, "SP500_companyNames.txt"
+            )
+            tmp_cn = f"{companyName_file}.tmp.{os.getpid()}"
+            with open(tmp_cn, "w") as f:
+                for i in range(len(symbolList)):
+                    if i < len(companyNamesList):
+                        f.write(symbolList[i] + ";" + companyNamesList[i] + "\n")
+                    else:
+                        f.write(symbolList[i] + ";\n")
+            os.replace(tmp_cn, companyName_file)
+            print("... wrote SP500_companyNames.txt")
 
         ### -----------------
         ### end of revised code
@@ -746,122 +753,147 @@ def read_symbols_list_web(json_fn: str, verbose: bool = True) -> Tuple[list, lis
 
 def get_symbols_changes(json_fn: str, verbose: bool = False) -> Tuple[list, list, list]:
 
-    from functions.GetParams import get_symbols_file
+    from functions.GetParams import get_hdf_store, get_symbols_file
+    from functions.hdf_lock import acquire_hdf_lock, record_pending_removals
 
     existing_symbols_file = get_symbols_file(json_fn)
     symbol_folder, symbol_fn = os.path.split(existing_symbols_file)
-    json_dir = os.path.split(json_fn)[0]
+
+    # Resolve HDF5 path for lock-guarded pending-removals journaling.
+    short_stem, _ = os.path.splitext(symbol_fn)
+    hdf_override = get_hdf_store(json_fn)
+    hdf5_path = (
+        os.path.abspath(hdf_override)
+        if hdf_override
+        else os.path.join(symbol_folder, f"{short_stem}_.hdf5")
+    )
 
     # get local symbols and company_name lists
     l_symbolList, l_companyNamesList = read_company_names_local(json_fn)
 
-    # get current symbols and company_name lists
+    # get current symbols and company_name lists WITHOUT disk side effects
     w_companyNamesList, w_symbolList = read_symbols_list_web(
-        json_fn, verbose=verbose
+        json_fn, verbose=verbose, write_files=False
     )
 
-    # update local list of company names with version from web
-    if "Naz100".lower() in symbol_folder.lower():
-        companyName_file = os.path.join( symbol_folder, "Naz100_companyNames.txt" )
-    elif "SP500".lower() in symbol_folder.lower():
-        companyName_file = os.path.join( symbol_folder, "SP500_companyNames.txt" )
-    with open( companyName_file, "w" ) as f:
-        for i in range( len(w_symbolList) ) :
-            f.write( w_symbolList[i] + ";" + w_companyNamesList[i] + "\n" )
+    # Parse date (both legacy dateToday for symbolsChanges.txt and ISO for journal).
+    now_dt = datetime.datetime.now()
+    dateToday = f"{now_dt.year}-{now_dt.month}-{now_dt.day}"
+    today_iso = now_dt.date().isoformat()
 
-    ###
-    ### compare old list with new list and print changes, if any
-    ###
+    # Compute removals and additions BEFORE mutating any membership files.
+    removedTickers = [t for t in l_symbolList if t not in w_symbolList]
+    addedTickers = [t for t in w_symbolList if t not in l_symbolList]
 
-    # file for index changes history
-    if "Naz100".lower() in symbol_fn.lower():
-        symbol_change_file = "Naz100_symbolsChanges.txt"
-        stock_index = "SP500"
-    elif "SP500".lower() in symbol_fn.lower():
-        symbol_change_file = "SP500_symbolsChanges.txt"
-        stock_index = "SP500"
-    symbols_changes_file = os.path.join( symbol_folder, symbol_change_file )
-    if os.path.exists(symbols_changes_file):
-        with open(symbols_changes_file, "r+") as f:
-            old_symbol_changesList = f.readlines()
-    else:
-        old_symbol_changesList = []
-    old_symbol_changesListText = ''
-    for i in range( len(old_symbol_changesList) ):
-        old_symbol_changesListText = old_symbol_changesListText + old_symbol_changesList[i]
+    def _atomic_write_text(dest_path: str, content: str) -> None:
+        tmp_path = f"{dest_path}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_path, dest_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
-    # parse date
-    year = datetime.datetime.now().year
-    month = datetime.datetime.now().month
-    day = datetime.datetime.now().day
-    dateToday = str(year)+"-"+str(month)+"-"+str(day)
+    # Journal removals strictly BEFORE writing companyNames.txt or *_Symbols.txt.
+    with acquire_hdf_lock(hdf5_path):
+        if removedTickers:
+            record_pending_removals(
+                symbol_folder,
+                [(t, today_iso) for t in removedTickers],
+                hdf5_path=hdf5_path,
+            )
 
-    # compare lists to check for tickers removed from the index
-    # - printing will be suppressed if "verbose = False"
-    removedTickers = []
-    removedTickersText = ''
-    print("")
-    for i, ticker in enumerate( l_symbolList ):
-        if ticker not in w_symbolList:
-            removedTickers.append( ticker )
-            if verbose:
-                print(" Ticker ", ticker, " has been removed from the "+ stock_index + " index")
-            removedTickersText = removedTickersText + "\n" + dateToday + " Remove " + ticker
+        # Atomically update companyNames.txt.
+        if "Naz100".lower() in symbol_folder.lower():
+            companyName_file = os.path.join(
+                symbol_folder, "Naz100_companyNames.txt"
+            )
+        elif "SP500".lower() in symbol_folder.lower():
+            companyName_file = os.path.join(
+                symbol_folder, "SP500_companyNames.txt"
+            )
+        else:
+            companyName_file = os.path.join(
+                symbol_folder, f"{short_stem}_companyNames.txt"
+            )
+        cn_lines = [
+            f"{w_symbolList[i]};{w_companyNamesList[i] if i < len(w_companyNamesList) else ''}\n"
+            for i in range(len(w_symbolList))
+        ]
+        _atomic_write_text(companyName_file, "".join(cn_lines))
 
-    # compare lists to check for tickers added to the index
-    # - printing will be suppressed if "verbose = False"
-    addedTickers = []
-    addedTickersText = ''
-    print("")
-    for i, ticker in enumerate( w_symbolList ):
-        if ticker not in l_symbolList:
-            addedTickers.append( ticker )
-            if verbose:
-                print(" Ticker ", ticker, " has been added to the Nasdaq100 index")
-            addedTickersText = addedTickersText + "\n" + dateToday + " Add    " + ticker
-
-    print("")
-    with open(symbols_changes_file, "w") as f:
-        f.write(addedTickersText)
-        f.write(removedTickersText)
-        f.write("\n")
-        f.write(old_symbol_changesListText)
-
-    print("****************")
-    print("addedTickers = ", addedTickers)
-    print("removedTickers = ", removedTickers)
-    print("****************")
-    ###
-    ### update symbols file with current list. Keep copy of of list.
-    ###
-
-    if removedTickers != [] or addedTickers != []:
-
-        # make copy of previous symbols list file
-        # symbol_directory = os.path.join( json_dir, "symbols" )
-        symbol_directory = symbol_folder
+        # Update symbolsChanges.txt.
         if "Naz100".lower() in symbol_fn.lower():
-            symbol_file = "Naz100_Symbols.txt"
             symbol_change_file = "Naz100_symbolsChanges.txt"
+            symbol_file = "Naz100_Symbols.txt"
             fn_stem = "Naz100_symbols__"
         elif "SP500".lower() in symbol_fn.lower():
-            symbol_file = "SP500_Symbols.txt"
             symbol_change_file = "SP500_symbolsChanges.txt"
+            symbol_file = "SP500_Symbols.txt"
             fn_stem = "SP500_symbols__"
-        symbols_changes_file = os.path.join( symbol_folder, symbol_change_file )
+        else:
+            symbol_change_file = f"{short_stem}_symbolsChanges.txt"
+            symbol_file = symbol_fn
+            fn_stem = f"{short_stem}__"
 
-        archive_symbol_file = fn_stem + str(datetime.date.today()) + ".txt"
-        symbols_file = os.path.join( symbol_directory, symbol_file )
-        archive_symbols_file = os.path.join( symbol_directory, archive_symbol_file )
+        symbols_changes_file = os.path.join(symbol_folder, symbol_change_file)
+        if os.path.exists(symbols_changes_file):
+            with open(symbols_changes_file, "r", encoding="utf-8") as f:
+                old_symbol_changesListText = f.read()
+        else:
+            old_symbol_changesListText = ""
 
-        with open( archive_symbols_file, "w" ) as f:
-            for i in range( len(l_symbolList) ) :
-                f.write( l_symbolList[i] + "\n" )
+        removedTickersText = "".join(
+            f"\n{dateToday} Remove {t}" for t in removedTickers
+        )
+        addedTickersText = "".join(
+            f"\n{dateToday} Add    {t}" for t in addedTickers
+        )
+        _atomic_write_text(
+            symbols_changes_file,
+            addedTickersText
+            + removedTickersText
+            + "\n"
+            + old_symbol_changesListText,
+        )
 
-        # make new symbols list file
-        with open( symbols_file, "w" ) as f:
-            for i in range( len(w_symbolList) ) :
-                f.write( w_symbolList[i] + "\n" )
+        print("****************")
+        print("addedTickers = ", addedTickers)
+        print("removedTickers = ", removedTickers)
+        print("****************")
+
+        # Always reconcile *_Symbols.txt against w_symbolList so a prior crash
+        # between companyNames.txt and *_Symbols.txt heals automatically.
+        symbols_file_path = os.path.join(symbol_folder, symbol_file)
+        existing_on_disk: list[str] = []
+        if os.path.exists(symbols_file_path):
+            with open(symbols_file_path, "r", encoding="utf-8") as fh:
+                existing_on_disk = [
+                    line.strip() for line in fh if line.strip()
+                ]
+        needs_symbols_reconcile = (
+            removedTickers != []
+            or addedTickers != []
+            or existing_on_disk != [str(s) for s in w_symbolList]
+        )
+        if needs_symbols_reconcile:
+            archive_symbol_file = fn_stem + str(datetime.date.today()) + ".txt"
+            archive_symbols_file = os.path.join(
+                symbol_folder, archive_symbol_file
+            )
+            _atomic_write_text(
+                archive_symbols_file,
+                "".join(f"{s}\n" for s in l_symbolList),
+            )
+            _atomic_write_text(
+                symbols_file_path,
+                "".join(f"{s}\n" for s in w_symbolList),
+            )
         # except:
         #     ###
         #     ### something didn't wor. print message and return old list.

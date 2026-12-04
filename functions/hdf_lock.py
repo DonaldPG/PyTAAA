@@ -16,6 +16,7 @@ import contextlib
 import dataclasses
 import datetime
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -36,6 +37,14 @@ REPAIRED_WINDOWS_COLUMNS = [
     "source",
     "repaired_at",
 ]
+EXIT_GRACE_KEY = "_pytaaa_exit_grace"
+EXIT_GRACE_COLUMNS = [
+    "symbol",
+    "removed_date",
+    "exit_month_prefix",
+    "status",
+]
+PENDING_REMOVALS_FILENAME = ".pending_removals.json"
 BACKUP_TIMESTAMP_FMT = "%Y%m%dT%H%M%SZ"
 
 
@@ -115,6 +124,20 @@ def _resolve_lock_path(hdf5_path: str) -> str:
     return os.path.join(parent, f"{os.path.basename(abs_path)}.lock")
 
 
+def _lock_state_key(pid: int, lock_path: str) -> tuple[int, str]:
+    """Return a filesystem-aware lookup key for ``_LOCK_STATES``.
+
+    Uses ``os.path.normcase`` (and lowercase on macOS Darwin APFS/HFS+
+    case-insensitive volumes) so paths differing only in letter case
+    (e.g. ``Naz100_symbols_.hdf5.lock`` vs ``Naz100_Symbols_.hdf5.lock``)
+    reenter cleanly on the same thread instead of colliding on ``flock``.
+    """
+    norm = os.path.normcase(lock_path)
+    if os.uname().sysname == "Darwin":
+        norm = norm.lower()
+    return (pid, norm)
+
+
 @contextlib.contextmanager
 def acquire_hdf_lock(hdf5_path: str) -> Iterator[str]:
     """Acquire a thread-owner-aware, fork-safe reentrant HDF5 lock.
@@ -141,7 +164,7 @@ def acquire_hdf_lock(hdf5_path: str) -> Iterator[str]:
     lock_path = _resolve_lock_path(hdf5_path)
     pid = os.getpid()
     tid = threading.get_ident()
-    key = (pid, lock_path)
+    key = _lock_state_key(pid, lock_path)
 
     parent_dir = os.path.dirname(lock_path)
     if parent_dir:
@@ -151,7 +174,7 @@ def acquire_hdf_lock(hdf5_path: str) -> Iterator[str]:
         # Clean up any stale entries from a different PID (safety net).
         stale_keys = [
             k for k, st in _LOCK_STATES.items()
-            if k[1] == lock_path and st.owner_pid != pid
+            if k[1] == key[1] and st.owner_pid != pid
         ]
         for stale_key in stale_keys:
             stale_state = _LOCK_STATES.pop(stale_key)
@@ -376,6 +399,206 @@ def merge_repaired_windows(
     return merged
 
 
+def empty_exit_grace_df() -> pd.DataFrame:
+    """Return an empty exit-grace DataFrame with canonical schema."""
+    return pd.DataFrame(columns=EXIT_GRACE_COLUMNS)
+
+
+def compute_exit_month_prefix(
+    removed_date: str, months_to_hold: int = 1
+) -> str:
+    """Compute next calendar-anchored rebalance month prefix (YYYY-MM-01).
+
+    Matches ``functions/dailyBacktest.py:330`` where scheduled rebalances
+    occur on months satisfying ``(month - 1) % months_to_hold == 0``.
+    Returns the earliest scheduled rebalance month strictly after
+    ``removed_date``'s ``(year, month)``.
+    """
+    dt = datetime.date.fromisoformat(str(removed_date).strip().split(" ")[0])
+    step = max(1, int(months_to_hold))
+    year, month = dt.year, dt.month
+    while True:
+        month += 1
+        if month > 12:
+            month = 1
+            year += 1
+        if (month - 1) % step == 0:
+            return f"{year:04d}-{month:02d}-01"
+
+
+def read_exit_grace(hdf5_path: str) -> pd.DataFrame:
+    """Read ``/_pytaaa_exit_grace`` from an HDF5 store if present."""
+    if not os.path.exists(hdf5_path):
+        return empty_exit_grace_df()
+    with pd.HDFStore(hdf5_path, mode="r") as store:
+        norm_keys = {_normalize_key(k): k for k in store.keys()}
+        if EXIT_GRACE_KEY not in norm_keys:
+            return empty_exit_grace_df()
+        df = store.get(norm_keys[EXIT_GRACE_KEY])
+    if not isinstance(df, pd.DataFrame):
+        raise HDFUnsupportedNodeError(
+            f"Key {EXIT_GRACE_KEY} must be a DataFrame, "
+            f"got {type(df).__name__}."
+        )
+    for col in EXIT_GRACE_COLUMNS:
+        if col not in df.columns:
+            raise HDFUnsupportedNodeError(
+                f"Key {EXIT_GRACE_KEY} missing column '{col}'."
+            )
+    return df[EXIT_GRACE_COLUMNS].copy()
+
+
+def merge_exit_grace(
+    existing: pd.DataFrame,
+    removed_events: list[tuple[str, str]],
+    current_index_set: set[str],
+    months_to_hold: int = 1,
+) -> pd.DataFrame:
+    """Merge removal events into ``/_pytaaa_exit_grace`` idempotently.
+
+    - Removes any row whose symbol is currently in ``current_index_set``
+      (re-added to the index).
+    - Keeps existing active and ``retired`` tombstone rows intact (never
+      re-enrolling an already-tracked or retired symbol).
+    - Enrolls new removals with ``status="active"`` and calendar-anchored
+      ``exit_month_prefix``.
+    """
+    rows: dict[str, dict[str, str]] = {}
+    if existing is not None and not existing.empty:
+        for _, r in existing.iterrows():
+            sym = str(r["symbol"]).strip()
+            if not sym or sym in current_index_set or sym == "CASH":
+                continue
+            rows[sym] = {
+                "symbol": sym,
+                "removed_date": str(r["removed_date"]),
+                "exit_month_prefix": str(r["exit_month_prefix"]),
+                "status": str(r["status"]),
+            }
+
+    for sym_raw, rem_date in removed_events:
+        sym = str(sym_raw).strip()
+        if not sym or sym == "CASH" or sym in current_index_set:
+            continue
+        if sym in rows:
+            # Idempotent: keep earliest removed_date / existing tombstone.
+            continue
+        rows[sym] = {
+            "symbol": sym,
+            "removed_date": str(rem_date),
+            "exit_month_prefix": compute_exit_month_prefix(
+                rem_date, months_to_hold=months_to_hold
+            ),
+            "status": "active",
+        }
+
+    if not rows:
+        return empty_exit_grace_df()
+    out = pd.DataFrame(
+        [rows[k] for k in sorted(rows.keys())], columns=EXIT_GRACE_COLUMNS
+    )
+    for col in EXIT_GRACE_COLUMNS:
+        out[col] = out[col].astype(str)
+    return out
+
+
+def _pending_removals_path(symbols_dir: str) -> str:
+    """Return path to the durable pending-removals journal."""
+    return os.path.join(os.path.abspath(symbols_dir), PENDING_REMOVALS_FILENAME)
+
+
+def read_pending_removals(symbols_dir: str) -> list[tuple[str, str]]:
+    """Read durable pending removal events ``[(symbol, removed_date), ...]``."""
+    path = _pending_removals_path(symbols_dir)
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    events: list[tuple[str, str]] = []
+    for item in raw if isinstance(raw, list) else []:
+        sym = str(item.get("symbol", "")).strip()
+        rem = str(item.get("removed_date", "")).strip()
+        if sym and rem:
+            events.append((sym, rem))
+    return events
+
+
+def _write_pending_removals_atomic(
+    symbols_dir: str, events: list[tuple[str, str]]
+) -> None:
+    """Atomically write ``.pending_removals.json`` via temp + os.replace."""
+    os.makedirs(symbols_dir, exist_ok=True)
+    path = _pending_removals_path(symbols_dir)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    payload = [
+        {"symbol": sym, "removed_date": rem} for sym, rem in events
+    ]
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def record_pending_removals(
+    symbols_dir: str,
+    removed_events: list[tuple[str, str]],
+    hdf5_path: Optional[str] = None,
+) -> list[tuple[str, str]]:
+    """Merge new removals into ``.pending_removals.json`` atomically.
+
+    Never overwrites earlier pending entries (deduplicates ``keep="first"``
+    by symbol). When ``hdf5_path`` is supplied, executes under
+    :func:`acquire_hdf_lock`.
+    """
+    ctx = (
+        acquire_hdf_lock(hdf5_path)
+        if hdf5_path
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        merged_map: dict[str, str] = {}
+        for sym, rem in read_pending_removals(symbols_dir):
+            merged_map.setdefault(sym, rem)
+        for sym_raw, rem_raw in removed_events:
+            sym = str(sym_raw).strip()
+            rem = str(rem_raw).strip()
+            if sym and rem and sym != "CASH":
+                merged_map.setdefault(sym, rem)
+        merged_list = sorted(merged_map.items())
+        _write_pending_removals_atomic(symbols_dir, merged_list)
+        return merged_list
+
+
+def clear_pending_removals(
+    symbols_dir: str,
+    committed_symbols: set[str],
+    hdf5_path: Optional[str] = None,
+) -> list[tuple[str, str]]:
+    """Remove committed symbols from ``.pending_removals.json`` atomically."""
+    ctx = (
+        acquire_hdf_lock(hdf5_path)
+        if hdf5_path
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        remaining = [
+            (sym, rem)
+            for sym, rem in read_pending_removals(symbols_dir)
+            if sym not in committed_symbols
+        ]
+        path = _pending_removals_path(symbols_dir)
+        if os.path.exists(path) or remaining:
+            _write_pending_removals_atomic(symbols_dir, remaining)
+        return remaining
+
+
 def _extract_storer_attrs(storer: Any) -> dict[str, Any]:
     """Extract comparable metadata attributes from a pandas HDF storer."""
     attrs_obj = getattr(storer, "attrs", None)
@@ -486,6 +709,7 @@ def atomic_write_hdf(
     target_key: str,
     target_df: pd.DataFrame,
     repaired_windows_df: Optional[pd.DataFrame] = None,
+    exit_grace_df: Optional[pd.DataFrame] = None,
     expected_stat: Optional[tuple[int, int]] = None,
     backup_subdir: str = "backups",
     max_backup_age_days: int = 28,
@@ -561,10 +785,10 @@ def atomic_write_hdf(
             with pd.HDFStore(abs_hdf, mode="r") as store:
                 existing_keys, existing_snapshots = _inspect_hdf_store(store)
 
-        managed_keys = {norm_target, REPAIRED_WINDOWS_KEY}
+        managed_keys = {norm_target, REPAIRED_WINDOWS_KEY, EXIT_GRACE_KEY}
         extra_keys = [k for k in existing_keys if k not in managed_keys]
 
-        # Preserve existing registry if caller did not supply a new one.
+        # Preserve existing registry / exit_grace if caller did not supply new.
         registry_to_write: Optional[pd.DataFrame] = repaired_windows_df
         if (
             registry_to_write is None
@@ -580,6 +804,17 @@ def atomic_write_hdf(
             registry_to_write = registry_to_write[
                 REPAIRED_WINDOWS_COLUMNS
             ].copy()
+
+        grace_to_write: Optional[pd.DataFrame] = exit_grace_df
+        if grace_to_write is None and EXIT_GRACE_KEY in existing_snapshots:
+            grace_to_write = existing_snapshots[EXIT_GRACE_KEY][0]
+
+        if grace_to_write is not None:
+            if not isinstance(grace_to_write, pd.DataFrame):
+                raise HDFUnsupportedNodeError(
+                    "exit_grace_df must be a DataFrame."
+                )
+            grace_to_write = grace_to_write[EXIT_GRACE_COLUMNS].copy()
 
         try:
             if extra_keys:
@@ -597,6 +832,12 @@ def atomic_write_hdf(
                             registry_to_write,
                             format="fixed",
                         )
+                    if grace_to_write is not None:
+                        tmp_store.put(
+                            EXIT_GRACE_KEY,
+                            grace_to_write,
+                            format="fixed",
+                        )
             else:
                 with pd.HDFStore(
                     tmp_path,
@@ -609,6 +850,12 @@ def atomic_write_hdf(
                         tmp_store.put(
                             REPAIRED_WINDOWS_KEY,
                             registry_to_write,
+                            format="fixed",
+                        )
+                    if grace_to_write is not None:
+                        tmp_store.put(
+                            EXIT_GRACE_KEY,
+                            grace_to_write,
                             format="fixed",
                         )
 
@@ -632,6 +879,17 @@ def atomic_write_hdf(
                         verify_snapshots[REPAIRED_WINDOWS_KEY][0],
                         registry_to_write,
                         REPAIRED_WINDOWS_KEY,
+                    )
+                if grace_to_write is not None:
+                    if EXIT_GRACE_KEY not in verify_snapshots:
+                        raise RuntimeError(
+                            f"Exit-grace key '{EXIT_GRACE_KEY}' "
+                            "missing on readback."
+                        )
+                    _verify_object_equal(
+                        verify_snapshots[EXIT_GRACE_KEY][0],
+                        grace_to_write,
+                        EXIT_GRACE_KEY,
                     )
 
                 for extra_k in extra_keys:
