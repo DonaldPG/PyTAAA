@@ -861,7 +861,7 @@ def _fix_quotes_locked(
     download_symbols_all = current_constituent_list + [
         s for s in active_grace_list if s not in current_index_set
     ]
-    symbols_text = " ".join(download_symbols_all).replace(".", "-")
+symbols_text = " ".join(download_symbols_all).strip()
 
     ### ----------------------------------------------------
     ### get quotes from hdf
